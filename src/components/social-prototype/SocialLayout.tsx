@@ -25,6 +25,7 @@ export function SocialLayout() {
     content: string;
     createdAt: string;
     statusDate?: string;
+    type?: "on_my_post" | "on_commented_post";
   };
   const clerkPublishableKey = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
   const clerkEnabled = Boolean(clerkPublishableKey) && !String(clerkPublishableKey).startsWith("YOUR_");
@@ -163,25 +164,10 @@ export function SocialLayout() {
     }
 
     let cancelled = false;
-    const storageKey = `birdfinds:comment-notifs:seen:${user.id}`;
-    const readSeen = () => {
-      if (typeof window === "undefined") return new Set<string>();
-      try {
-        const raw = window.localStorage.getItem(storageKey);
-        const parsed = raw ? (JSON.parse(raw) as string[]) : [];
-        return new Set(Array.isArray(parsed) ? parsed : []);
-      } catch {
-        return new Set<string>();
-      }
-    };
-    const writeSeen = (ids: string[]) => {
-      if (typeof window === "undefined") return;
-      try {
-        window.localStorage.setItem(storageKey, JSON.stringify(ids.slice(0, 300)));
-      } catch {
-        // ignore
-      }
-    };
+    // seenBeforeRef tracks the server-side timestamp so we can detect unseen
+    // notifications without relying on localStorage (cross-device safe).
+    const seenBeforeRef = { current: null as string | null };
+    const lastUnseenCountRef = { current: 0 };
 
     const readCommentNotifications = async () => {
       const controller = new AbortController();
@@ -191,17 +177,26 @@ export function SocialLayout() {
         if (!response.ok) return;
         const payload = await response.json();
         const notifications = Array.isArray(payload?.notifications) ? payload.notifications : [];
-        const ids = notifications.map((entry: { id?: unknown }) => String(entry?.id || "")).filter(Boolean);
-        const seen = readSeen();
+        const serverSeenBefore: string | null = payload?.seenBefore ?? null;
 
-        if (seen.size === 0 && ids.length > 0) {
-          // First load baseline: do not notify for historical comments.
-          writeSeen(ids);
+        if (serverSeenBefore === null && notifications.length > 0 && seenBeforeRef.current === null) {
+          // First load with no server-side seen record: mark all current as seen
+          // so we don't retroactively notify for historical comments.
+          void fetch("/api/social/notifications", { method: "POST", cache: "no-store" });
+          seenBeforeRef.current = new Date().toISOString();
           setCommentNotificationCount(0);
           return;
         }
 
-        const unseen = notifications.filter((entry: { id?: unknown }) => !seen.has(String(entry?.id || "")));
+        seenBeforeRef.current = serverSeenBefore;
+
+        const unseen = serverSeenBefore
+          ? notifications.filter(
+              (entry: { createdAt?: string }) =>
+                entry.createdAt && entry.createdAt > serverSeenBefore,
+            )
+          : [];
+
         const allMapped: CommentNotification[] = (notifications as Record<string, unknown>[]).map((entry) => ({
           id: String(entry.id || ""),
           statusId: String(entry.statusId || ""),
@@ -209,18 +204,31 @@ export function SocialLayout() {
           content: String(entry.content || ""),
           createdAt: String(entry.createdAt || ""),
           statusDate: entry.statusDate ? String(entry.statusDate) : undefined,
+          type: (entry.type === "on_commented_post" ? "on_commented_post" : "on_my_post") as
+            | "on_my_post"
+            | "on_commented_post",
         })).filter((entry: CommentNotification) => Boolean(entry.id && entry.statusId));
-        if (!cancelled && unseen.length > 0) {
-          const newest = unseen[0] as { fromUsername?: string; content?: string };
+
+        // Only toast when the unseen count genuinely increases (new comments
+        // arrived since the last poll), not on every poll cycle.  This prevents
+        // the multi-pinging behaviour where the same notifications keep
+        // triggering toasts.
+        if (!cancelled && unseen.length > lastUnseenCountRef.current) {
+          const newest = unseen[0] as { fromUsername?: string; type?: string };
+          const isReply = newest.type === "on_commented_post";
           pushToast({
-            message: unseen.length === 1
-              ? `New comment from ${newest.fromUsername || "someone"}`
-              : `${unseen.length} new comments on your posts`,
+            message:
+              unseen.length === 1
+                ? isReply
+                  ? `New comment from ${newest.fromUsername || "someone"} on a post you commented on`
+                  : `New comment from ${newest.fromUsername || "someone"}`
+                : `${unseen.length} new comments`,
             tone: "info",
             href: "/",
           });
         }
         if (!cancelled) {
+          lastUnseenCountRef.current = unseen.length;
           setCommentNotificationCount(unseen.length);
           setCommentNotifications(allMapped);
         }
@@ -232,14 +240,13 @@ export function SocialLayout() {
     };
 
     const markVisibleAsSeen = async () => {
-      const response = await fetch("/api/social/notifications", { cache: "no-store" });
-      if (!response.ok) return;
-      const payload = await response.json();
-      const notifications = Array.isArray(payload?.notifications) ? payload.notifications : [];
-      const ids = notifications.map((entry: { id?: unknown }) => String(entry?.id || "")).filter(Boolean);
-      writeSeen(ids);
+      // Update server-side seen timestamp so all devices see this as cleared.
+      const res = await fetch("/api/social/notifications", { method: "POST", cache: "no-store" });
+      if (!res.ok) return;
+      const payload = await res.json();
+      seenBeforeRef.current = payload?.seenBefore ?? seenBeforeRef.current;
       if (!cancelled) {
-        // Zero the badge but preserve the notification list.
+        lastUnseenCountRef.current = 0;
         setCommentNotificationCount(0);
       }
     };
@@ -256,19 +263,15 @@ export function SocialLayout() {
 
     const onMarkSeen = () => { void markVisibleAsSeen(); };
     window.addEventListener("birdfinds:notifications-seen", onMarkSeen);
+
     const onOpenNotification = (event: Event) => {
       const customEvent = event as CustomEvent<{ notificationId?: string; statusId?: string }>;
-      const notificationId = String(customEvent.detail?.notificationId || "");
       const statusId = String(customEvent.detail?.statusId || "");
-      if (!notificationId || !statusId) return;
+      if (!statusId) return;
 
-      const seen = readSeen();
-      if (!seen.has(notificationId)) {
-        seen.add(notificationId);
-        writeSeen(Array.from(seen));
-        // Decrement badge but keep the notification in the list.
-        setCommentNotificationCount((prev) => Math.max(0, prev - 1));
-      }
+      // Mark all seen when any notification is clicked (keeps UX simple and
+      // ensures cross-device consistency).
+      void markVisibleAsSeen();
 
       // Persist intent so SocialFeed can pick it up on mount when navigating cross-page.
       window.sessionStorage.setItem("birdfinds:pending-thread", statusId);
@@ -287,7 +290,7 @@ export function SocialLayout() {
 
   if (authLoading || profileLoading) {
     return (
-      <div className="min-h-screen bg-white font-mono text-neutral-900 flex items-center justify-center">
+      <div className="bf-type min-h-screen bg-white font-mono text-neutral-900 flex items-center justify-center">
         <div className="text-neutral-400 text-xs uppercase tracking-widest">Loading...</div>
       </div>
     );
@@ -319,8 +322,8 @@ export function SocialLayout() {
     : "/";
 
   return (
-    <div className="min-h-screen bg-white font-mono text-neutral-900">
-      <div className="max-w-2xl mx-auto p-3 sm:p-6 min-h-screen flex flex-col">
+    <div className="bf-type min-h-screen bg-white font-mono text-neutral-900">
+      <div className="max-w-2xl lg:max-w-3xl mx-auto p-3 sm:p-6 min-h-screen flex flex-col">
         <header className="relative z-40 flex items-center justify-between mb-4 sm:mb-8 border-b border-neutral-300 pb-3 sm:pb-4">
           <div className="flex items-center gap-4">
             <Link href="/" onClick={handleReset} className="relative w-16 h-10 block hover:opacity-80 transition-opacity">
@@ -337,11 +340,11 @@ export function SocialLayout() {
                     // eslint-disable-next-line @next/next/no-img-element
                     <img src={profile.avatarUrl} alt="" className="w-6 h-6 rounded-full object-cover border border-neutral-300" />
                   ) : (
-                    <span className="w-6 h-6 rounded-full bg-neutral-200 flex items-center justify-center text-[10px] font-bold text-neutral-500 border border-neutral-300">
+                    <span className="w-6 h-6 rounded-full bg-neutral-200 flex items-center justify-center text-[11px] font-bold text-neutral-500 border border-neutral-300">
                       {userDisplay.charAt(0).toUpperCase()}
                     </span>
                   )}
-                  <span className="text-[10px] uppercase tracking-widest text-neutral-500">{userDisplay}</span>
+                  <span className="text-[11px] uppercase tracking-widest text-neutral-500">{userDisplay}</span>
                 </Link>
                 <AccountMenu
                   pileHref={pileHref}
@@ -375,13 +378,13 @@ export function SocialLayout() {
 
         <main className="flex-grow">
           {!user && (
-            <div className="mb-4 border border-neutral-300 bg-neutral-50 p-3 text-[10px] uppercase tracking-widest text-neutral-600">
+            <div className="mb-4 border border-neutral-300 bg-neutral-50 p-3 text-[11px] uppercase tracking-widest text-neutral-600">
               Sign in to post and comment.
             </div>
           )}
 
           {showAbout && (
-            <div className="mb-4 border border-neutral-300 bg-neutral-50 p-3 text-[10px] uppercase tracking-widest text-neutral-600">
+            <div className="mb-4 border border-neutral-300 bg-neutral-50 p-3 text-[11px] uppercase tracking-widest text-neutral-600">
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <p className="font-bold text-neutral-700">About Birdfinds</p>
@@ -422,7 +425,7 @@ export function SocialLayout() {
                       router.replace("/");
                     }
                   }}
-                  className="text-[10px] uppercase tracking-widest text-neutral-500 hover:text-neutral-800"
+                  className="text-[11px] uppercase tracking-widest text-neutral-500 hover:text-neutral-800"
                 >
                   Close
                 </button>
@@ -433,17 +436,20 @@ export function SocialLayout() {
           {showOnboardingChecklist && (
             <div className="mb-4 border border-neutral-300 bg-neutral-50 p-3 text-neutral-700">
               <div className="flex items-start justify-between gap-3">
-                <p className="text-[10px] font-bold uppercase tracking-widest">Getting Started</p>
+                <p className="text-[11px] font-bold uppercase tracking-widest">Finish Setting Up</p>
                 <button
                   onClick={handleDismissOnboardingChecklist}
-                  className="text-[10px] uppercase tracking-widest text-neutral-500 hover:text-neutral-800"
+                  className="text-[11px] uppercase tracking-widest text-neutral-500 hover:text-neutral-800"
                 >
                   Hide
                 </button>
               </div>
+              <p className="mt-2 text-xs text-neutral-500 leading-relaxed">
+                Complete your profile setup so you can start posting. It only takes a minute.
+              </p>
               <ol className="mt-2 space-y-1 text-xs">
                 <li className={stepOneComplete ? "text-green-700" : "text-neutral-800"}>
-                  {stepOneComplete ? "✓" : "□"} 1. Username ready
+                  {stepOneComplete ? "✓" : "□"} 1. Confirm username
                 </li>
                 <li className={stepTwoComplete ? "text-green-700" : "text-neutral-800"}>
                   {stepTwoComplete ? "✓" : "□"} 2. Add avatar
@@ -452,9 +458,9 @@ export function SocialLayout() {
                   {stepThreeComplete ? "✓" : "□"} 3. Choose categories
                 </li>
               </ol>
-              <div className="mt-3 flex flex-wrap gap-2 text-[10px] uppercase tracking-widest">
-                <Link href="/settings/profile-setup" className="border border-neutral-300 px-2 py-1 hover:bg-neutral-100">
-                  Get Started
+              <div className="mt-3 flex flex-wrap gap-2 text-[11px] uppercase tracking-widest">
+                <Link href="/settings/profile-setup" className="border border-neutral-300 px-3 py-1.5 hover:bg-neutral-100 font-bold">
+                  Continue Setup
                 </Link>
               </div>
             </div>
@@ -464,15 +470,13 @@ export function SocialLayout() {
             <>
               {needsFirstPost && (
                 <div className="mb-4 border border-neutral-300 bg-neutral-50 p-3 text-neutral-700">
-                  <p className="text-[10px] font-bold uppercase tracking-widest">Your First Post</p>
+                  <p className="text-[11px] font-bold uppercase tracking-widest">Your First Post</p>
                   <div className="mt-2 space-y-1.5 text-xs text-neutral-600">
                     <p>
-                      Add an item to your status by typing <span className="font-mono bg-neutral-200 px-0.5">@item</span> and
-                      then clicking the category. Click the table to open its card and add a rating or notes.
+                      Open the composer below to write your first daily status. A quick walkthrough will explain how to tag your finds, fill out cards, and link items to your text.
                     </p>
-                    <p>You can also add items without linking them to your status.</p>
                   </div>
-                  <div className="mt-3 flex flex-wrap gap-2 text-[10px] uppercase tracking-widest">
+                  <div className="mt-3 flex flex-wrap gap-2 text-[11px] uppercase tracking-widest">
                     <button
                       onClick={() => {
                         const target = document.getElementById("first-post-composer");
@@ -485,7 +489,7 @@ export function SocialLayout() {
                           window.dispatchEvent(new CustomEvent("birdpile:edit-entry", { detail: {} }));
                         }, 120);
                       }}
-                      className="border border-neutral-300 px-2 py-1 hover:bg-neutral-100"
+                      className="border border-neutral-300 px-3 py-1.5 hover:bg-neutral-100 font-bold"
                     >
                       Write First Post
                     </button>
@@ -510,7 +514,7 @@ export function SocialLayout() {
               href="https://birdpile.com"
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-block border border-neutral-300 px-3 py-2 text-[10px] uppercase tracking-widest text-neutral-600 hover:text-neutral-900 hover:border-neutral-500"
+              className="inline-block border border-neutral-300 px-3 py-2 text-[11px] uppercase tracking-widest text-neutral-600 hover:text-neutral-900 hover:border-neutral-500"
             >
               Visit the Birdpile
             </a>
@@ -521,11 +525,11 @@ export function SocialLayout() {
 
       <nav className="fixed bottom-0 inset-x-0 border-t border-neutral-300 bg-white/95 backdrop-blur sm:hidden">
         <div className="max-w-2xl mx-auto grid grid-cols-3">
-          <Link href="/" className="py-2 text-center text-[10px] uppercase tracking-widest text-neutral-600">Feed</Link>
-          <Link href={pileHref} className="py-2 text-center text-[10px] uppercase tracking-widest text-neutral-600">
+          <Link href="/" className="py-2 text-center text-[11px] uppercase tracking-widest text-neutral-600">Feed</Link>
+          <Link href={pileHref} className="py-2 text-center text-[11px] uppercase tracking-widest text-neutral-600">
             My Pile
           </Link>
-          <Link href={user ? "/settings" : "/"} className="py-2 text-center text-[10px] uppercase tracking-widest text-neutral-600">
+          <Link href={user ? "/settings" : "/"} className="py-2 text-center text-[11px] uppercase tracking-widest text-neutral-600">
             Menu
           </Link>
         </div>
