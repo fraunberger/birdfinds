@@ -48,7 +48,7 @@ export default function SettingsPage() {
     }
   };
 
-  const openAccountSettings = async (startPath?: "email-addresses" | "security") => {
+  const openAccountSettings = async (startPath?: "/security") => {
     setCredentialsError(null);
     try {
       if (startPath) {
@@ -189,7 +189,7 @@ export default function SettingsPage() {
           <div className="border border-neutral-300 p-3">
             <p className="text-[11px] uppercase tracking-widest text-neutral-500">Login Credentials</p>
             <button
-              onClick={() => (canManageEmail ? openAccountSettings("email-addresses") : openAccountSettings())}
+              onClick={() => openAccountSettings()}
               className="mt-2 text-[11px] uppercase tracking-widest border border-neutral-300 px-2 py-1 hover:bg-neutral-100"
             >
               Change Login Username/Email
@@ -204,7 +204,7 @@ export default function SettingsPage() {
           <div className="border border-neutral-300 p-3">
             <p className="text-[11px] uppercase tracking-widest text-neutral-500">Login Credentials</p>
             <button
-              onClick={() => (canManagePassword ? openAccountSettings("security") : openAccountSettings())}
+              onClick={() => (canManagePassword ? openAccountSettings("/security") : openAccountSettings())}
               className="mt-2 text-[11px] uppercase tracking-widest border border-neutral-300 px-2 py-1 hover:bg-neutral-100"
             >
               Change Password
