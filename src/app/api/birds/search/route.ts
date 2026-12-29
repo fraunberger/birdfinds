@@ -70,7 +70,6 @@ async function getNASpecies(apiKey: string): Promise<Set<string>> {
 export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
     const query = searchParams.get('q')?.trim();
-    const testKey = searchParams.get('_key')?.trim();
 
     if (!query) {
         return NextResponse.json({ error: 'Query parameter "q" is required' }, { status: 400 });
@@ -81,7 +80,7 @@ export async function GET(request: Request) {
         return NextResponse.json({ error: 'Too many requests' }, { status: 429 });
     }
 
-    const apiKey = testKey || process.env.EBIRD_API_KEY;
+    const apiKey = process.env.EBIRD_API_KEY;
     if (!apiKey) {
         return NextResponse.json({ error: 'eBird API key not configured' }, { status: 503 });
     }
@@ -115,8 +114,7 @@ export async function GET(request: Request) {
 
         return NextResponse.json(results);
     } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Internal server error';
-        console.error('Bird search error:', msg);
-        return NextResponse.json({ error: msg }, { status: 500 });
+        console.error('Bird search error:', error);
+        return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
     }
 }

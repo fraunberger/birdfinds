@@ -11,7 +11,6 @@ const mimeExtMap: Record<string, string> = {
   "image/png": "png",
   "image/webp": "webp",
   "image/gif": "gif",
-  "image/svg+xml": "svg",
   "image/avif": "avif",
   "image/heic": "heic",
   "image/heif": "heif",

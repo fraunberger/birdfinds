@@ -5,6 +5,7 @@ import { getOrCreateLinkedSupabaseUser } from "@/lib/social-prototype/server-aut
 import { isSocialAdmin } from "@/lib/social-prototype/admin-auth";
 import { rateLimit } from "@/lib/rate-limit";
 import { parseItemMeta, getItemExternalIdentityKey } from "@/lib/social-prototype/item-meta";
+import { ownUploadPath } from "@/lib/social-prototype/uploads";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 // ── Input length limits ─────────────────────────────────────────────
@@ -125,6 +126,18 @@ const ensureOwnComment = async (supabaseAdmin: SupabaseClient, commentId: string
   }
 };
 
+/** The path of one of this user's own uploads, or null if the URL is anything else. */
+const ownUpload = (supabaseAdmin: SupabaseClient, bucket: "photos" | "avatars", url: string, userId: string) =>
+  ownUploadPath(url, supabaseAdmin.storage.from(bucket).getPublicUrl("").data.publicUrl, userId);
+
+/** Best-effort removal of a post's photo file, only ever from the user's own folder. */
+const removeOwnPhoto = async (supabaseAdmin: SupabaseClient, photoUrl: string | null | undefined, userId: string) => {
+  const path = photoUrl ? ownUpload(supabaseAdmin, "photos", photoUrl, userId) : null;
+  if (!path) return;
+  try {
+    await supabaseAdmin.storage.from("photos").remove([path]);
+  } catch { /* best-effort cleanup */ }
+};
 
 const extractErrorMessage = (error: unknown) => {
   if (error instanceof Error) return error.message;
@@ -238,17 +251,12 @@ export async function POST(req: NextRequest) {
       const statusId = String(payload.statusId || "");
       const photoUrl = payload.photoUrl ? String(payload.photoUrl) : null;
       const current = await ensureOwnStatus(supabaseAdmin, statusId, linkedUserId);
+      if (photoUrl && !ownUpload(supabaseAdmin, "photos", photoUrl, linkedUserId)) {
+        return NextResponse.json({ error: "Photo must be one you uploaded" }, { status: 400 });
+      }
 
       // If replacing or removing, delete old file from storage
-      if (current.photo_url) {
-        try {
-          const url = new URL(current.photo_url);
-          const pathMatch = url.pathname.match(/\/photos\/(.+)$/);
-          if (pathMatch) {
-            await supabaseAdmin.storage.from("photos").remove([decodeURIComponent(pathMatch[1])]);
-          }
-        } catch { /* best-effort cleanup */ }
-      }
+      await removeOwnPhoto(supabaseAdmin, current.photo_url, linkedUserId);
 
       const { error } = await supabaseAdmin
         .from("social_statuses")
@@ -262,16 +270,7 @@ export async function POST(req: NextRequest) {
       const statusId = String(payload.statusId || "");
       const current = await ensureOwnStatus(supabaseAdmin, statusId, linkedUserId);
 
-      // Clean up photo from storage if present
-      if (current.photo_url) {
-        try {
-          const url = new URL(current.photo_url);
-          const pathMatch = url.pathname.match(/\/photos\/(.+)$/);
-          if (pathMatch) {
-            await supabaseAdmin.storage.from("photos").remove([decodeURIComponent(pathMatch[1])]);
-          }
-        } catch { /* best-effort cleanup */ }
-      }
+      await removeOwnPhoto(supabaseAdmin, current.photo_url, linkedUserId);
 
       // Delete children before parent to respect FK constraints
       await supabaseAdmin.from("social_comments").delete().eq("status_id", statusId);
@@ -630,6 +629,13 @@ export async function POST(req: NextRequest) {
         : payload.avatarUrl == null || payload.avatarUrl === ""
           ? null
           : truncate(String(payload.avatarUrl), MAX_AVATAR_URL);
+      if (
+        avatarUrl
+        && avatarUrl !== existingProfile?.avatar_url
+        && !ownUpload(supabaseAdmin, "avatars", avatarUrl, linkedUserId)
+      ) {
+        return NextResponse.json({ error: "Avatar must be an image you uploaded" }, { status: 400 });
+      }
 
       const { error } = await supabaseAdmin
         .from("user_profiles")

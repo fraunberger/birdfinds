@@ -16,6 +16,7 @@ interface ITunesEpisodeResult {
     releaseDate?: string;
     wrapperType?: string;
     kind?: string;
+    feedUrl?: string;
 }
 
 interface ITunesLookupResponse {
@@ -70,67 +71,56 @@ const parseAtomEntries = (xml: string): ParsedEpisode[] => {
 
 export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
-    const rawFeedUrl = searchParams.get('feedUrl')?.trim();
-    const rawPodcastId = searchParams.get('podcastId')?.trim();
+    const podcastId = searchParams.get('podcastId')?.trim() || '';
     const requestedLimit = Number(searchParams.get('limit') || DEFAULT_EPISODE_LIMIT);
     const episodeLimit = Number.isFinite(requestedLimit)
         ? Math.min(Math.max(Math.floor(requestedLimit), 1), MAX_EPISODE_LIMIT)
         : DEFAULT_EPISODE_LIMIT;
 
-    if (!rawFeedUrl && !rawPodcastId) {
-        return NextResponse.json({ error: 'Query parameter "podcastId" or "feedUrl" is required' }, { status: 400 });
+    if (!/^\d+$/.test(podcastId)) {
+        return NextResponse.json({ error: 'Query parameter "podcastId" is required' }, { status: 400 });
     }
 
     try {
         // Prefer iTunes lookup by show ID (usually returns more episodes than RSS feeds).
-        if (rawPodcastId) {
-            const upstreamUrl = new URL('https://itunes.apple.com/lookup');
-            upstreamUrl.searchParams.set('id', rawPodcastId);
-            upstreamUrl.searchParams.set('entity', 'podcastEpisode');
-            upstreamUrl.searchParams.set('limit', String(Math.min(episodeLimit, ITUNES_MAX_EPISODE_LIMIT)));
+        const upstreamUrl = new URL('https://itunes.apple.com/lookup');
+        upstreamUrl.searchParams.set('id', podcastId);
+        upstreamUrl.searchParams.set('entity', 'podcastEpisode');
+        upstreamUrl.searchParams.set('limit', String(Math.min(episodeLimit, ITUNES_MAX_EPISODE_LIMIT)));
 
-            const lookupResponse = await fetch(upstreamUrl.toString(), {
-                headers: { Accept: 'application/json' },
-                next: { revalidate: 300 },
-            });
-
-            if (lookupResponse.ok) {
-                const lookupData = (await lookupResponse.json()) as ITunesLookupResponse;
-                const episodes = (lookupData.results || [])
-                    .filter((entry) => entry.wrapperType === 'podcastEpisode' || entry.kind === 'podcast-episode')
-                    .map((entry) => ({
-                        id: String(entry.trackId || ''),
-                        title: (entry.trackName || '').trim(),
-                        publishedAt: (entry.releaseDate || '').trim(),
-                    }))
-                    .filter((entry) => entry.id && entry.title)
-                    .slice(0, episodeLimit);
-
-                if (episodes.length > 0) {
-                    return NextResponse.json(episodes);
-                }
-            } else {
-                const text = await lookupResponse.text();
-                console.error('Podcast iTunes lookup failed:', lookupResponse.status, text.slice(0, 400));
-            }
+        const lookupResponse = await fetch(upstreamUrl.toString(), {
+            headers: { Accept: 'application/json' },
+            next: { revalidate: 300 },
+        });
+        if (!lookupResponse.ok) {
+            const text = await lookupResponse.text();
+            console.error('Podcast iTunes lookup failed:', lookupResponse.status, text.slice(0, 400));
+            return NextResponse.json({ error: 'Failed to fetch podcast episodes' }, { status: 502 });
         }
 
-        if (!rawFeedUrl) {
+        const lookupData = (await lookupResponse.json()) as ITunesLookupResponse;
+        const episodes = (lookupData.results || [])
+            .filter((entry) => entry.wrapperType === 'podcastEpisode' || entry.kind === 'podcast-episode')
+            .map((entry) => ({
+                id: String(entry.trackId || ''),
+                title: (entry.trackName || '').trim(),
+                publishedAt: (entry.releaseDate || '').trim(),
+            }))
+            .filter((entry) => entry.id && entry.title)
+            .slice(0, episodeLimit);
+        if (episodes.length > 0) {
+            return NextResponse.json(episodes);
+        }
+
+        // No episodes in the catalog, so read the show's own feed. Its address comes from
+        // iTunes and never from the request: this route is public, and fetching a URL the
+        // caller chose would let anyone send traffic through this server.
+        const feedUrl = lookupData.results?.find((entry) => entry.feedUrl)?.feedUrl;
+        if (!feedUrl) {
             return NextResponse.json([]);
         }
 
-        let feedUrl: URL;
-        try {
-            feedUrl = new URL(rawFeedUrl);
-        } catch {
-            return NextResponse.json({ error: 'Invalid feedUrl' }, { status: 400 });
-        }
-
-        if (feedUrl.protocol !== 'http:' && feedUrl.protocol !== 'https:') {
-            return NextResponse.json({ error: 'Invalid feed protocol' }, { status: 400 });
-        }
-
-        const response = await fetch(feedUrl.toString(), {
+        const response = await fetch(feedUrl, {
             headers: {
                 Accept: 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.1',
                 'User-Agent': 'Birdfinds/1.0 PodcastEpisodeLookup',

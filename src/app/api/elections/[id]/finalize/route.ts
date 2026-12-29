@@ -7,17 +7,14 @@ export async function POST(
 ) {
     const { id } = await params;
 
-    // No auth needed? User said "anyone can finish". Logic assumes inside room with knowledge?
-    // I'll enforce codeword at least if passed, but prompt implies open "finish" button.
-    // I'll check codeword if provided, but maybe just trust.
-    // Let's require codeword in body.
+    // Anyone in the room can finish, and knowing the codeword is what puts them in the room.
     const body = await request.json();
     const { groupCodeword } = body;
 
     const election = await store.getElection(id);
     if (!election) return NextResponse.json({ error: "Not Found" }, { status: 404 });
 
-    if (groupCodeword && election.groupCodeword !== groupCodeword) {
+    if (election.groupCodeword !== groupCodeword) {
         return NextResponse.json({ error: "Invalid Codeword" }, { status: 403 });
     }
 

@@ -123,7 +123,7 @@ export function ConsumableModal({ isOpen, onClose, onSave, onSaveBatch, onDelete
             try {
                 setIsLoadingEpisodes(true);
                 const response = await fetch(
-                    `/api/podcasts/episodes?podcastId=${encodeURIComponent(selectedPodcast.id)}&feedUrl=${encodeURIComponent(selectedPodcast.feedUrl)}&limit=300`,
+                    `/api/podcasts/episodes?podcastId=${encodeURIComponent(selectedPodcast.id)}&limit=300`,
                     { signal: controller.signal }
                 );
                 if (!response.ok) { setPodcastEpisodes([]); return; }

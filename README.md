@@ -69,6 +69,7 @@ Run these SQL files in Supabase SQL Editor:
 2. `data/sql/add_user_profile_category_configs.sql`
 3. `data/sql/transfer_birdfinds_mike_to_michael_fraunberger.sql` (if migrating existing posts)
 4. `data/sql/add_profile_visibility.sql`
+5. `data/sql/security_hardening.sql` (last: it locks down functions the other scripts create)
 
 ## Clerk Production Cutover + User Migration
 
