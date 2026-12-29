@@ -61,6 +61,10 @@ npm run dev
 
 4. Open `http://localhost:3000`.
 
+## Security Headers
+
+`src/lib/security-headers.ts` sends a Content-Security-Policy with every page. If you add a third-party script or embed, or call a new API from the browser, add its host there or browsers will block it.
+
 ## Clerk + Social Write Migration
 
 Run these SQL files in Supabase SQL Editor:
