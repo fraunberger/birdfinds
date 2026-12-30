@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth, clerkClient } from "@clerk/nextjs/server";
+import { errorResponse } from "@/lib/api-error";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 
 async function deleteBucketObjects(bucketName: string, supabaseUserId: string) {
@@ -101,8 +102,7 @@ export async function DELETE() {
 
     return NextResponse.json({ ok: true });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Failed to delete account";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return errorResponse("social/account", error);
   }
 }
 

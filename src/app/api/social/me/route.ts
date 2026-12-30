@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
+import { errorResponse } from "@/lib/api-error";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { getOrCreateLinkedSupabaseUser } from "@/lib/social-prototype/server-auth";
 import { getAdminList, isSocialAdmin } from "@/lib/social-prototype/admin-auth";
@@ -67,17 +68,7 @@ export async function GET() {
       hasPublishedPost: Boolean(publishedStatuses?.length),
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    logMeDebug(requestId, "failed", {
-      error: message,
-      durationMs: Date.now() - startedAt,
-    });
-    return NextResponse.json(
-      {
-        error: message,
-        hint: "If this mentions clerk_user_links, run data/sql/create_clerk_user_links.sql in Supabase SQL Editor.",
-      },
-      { status: 500 }
-    );
+    logMeDebug(requestId, "failed", { durationMs: Date.now() - startedAt });
+    return errorResponse("social/me", error);
   }
 }

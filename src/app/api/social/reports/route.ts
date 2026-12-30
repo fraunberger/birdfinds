@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
+import { errorResponse } from "@/lib/api-error";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { getOrCreateLinkedSupabaseUser } from "@/lib/social-prototype/server-auth";
 import { isSocialAdmin } from "@/lib/social-prototype/admin-auth";
@@ -58,7 +59,7 @@ export async function GET() {
     .order("created_at", { ascending: false })
     .limit(200);
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (error) return errorResponse("social/reports", error);
 
   const reports = (data || []) as ReportRow[];
   const statusIds = reports.filter((r) => r.target_type === "status").map((r) => r.target_id);
@@ -146,6 +147,6 @@ export async function DELETE(req: NextRequest) {
 
   const supabaseAdmin = getSupabaseAdmin();
   const { error } = await supabaseAdmin.from("social_reports").delete().eq("id", reportId);
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (error) return errorResponse("social/reports", error);
   return NextResponse.json({ ok: true });
 }

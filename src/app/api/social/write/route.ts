@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth, getAuth } from "@clerk/nextjs/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
+import { errorResponse, RequestError } from "@/lib/api-error";
 import { getOrCreateLinkedSupabaseUser } from "@/lib/social-prototype/server-auth";
 import { isSocialAdmin } from "@/lib/social-prototype/admin-auth";
 import { rateLimit } from "@/lib/rate-limit";
@@ -99,7 +100,7 @@ const ensureOwnStatus = async (supabaseAdmin: SupabaseClient, statusId: string, 
     .eq("id", statusId)
     .maybeSingle();
   if (!data || data.user_id !== userId) {
-    throw new Error("Not authorized for status");
+    throw new RequestError("Not authorized for status", 403);
   }
   return data as { id: string; user_id: string; date: string; published: boolean; baby_bird_url?: string | null; photo_url?: string | null };
 };
@@ -110,7 +111,7 @@ const ensureOwnItem = async (supabaseAdmin: SupabaseClient, itemId: string, user
     .select("id,status_id")
     .eq("id", itemId)
     .maybeSingle();
-  if (!data) throw new Error("Item not found");
+  if (!data) throw new RequestError("Item not found", 404);
   return ensureOwnStatus(supabaseAdmin, data.status_id, userId);
 };
 
@@ -120,7 +121,7 @@ const ensureOwnComment = async (supabaseAdmin: SupabaseClient, commentId: string
     .select("id,user_id,status_id")
     .eq("id", commentId)
     .maybeSingle();
-  if (!data) throw new Error("Comment not found");
+  if (!data) throw new RequestError("Comment not found", 404);
   if (data.user_id !== userId) {
     await ensureOwnStatus(supabaseAdmin, data.status_id, userId);
   }
@@ -137,21 +138,6 @@ const removeOwnPhoto = async (supabaseAdmin: SupabaseClient, photoUrl: string | 
   try {
     await supabaseAdmin.storage.from("photos").remove([path]);
   } catch { /* best-effort cleanup */ }
-};
-
-const extractErrorMessage = (error: unknown) => {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  if (error && typeof error === "object") {
-    const message = "message" in error ? String((error as { message?: unknown }).message || "") : "";
-    const code = "code" in error ? String((error as { code?: unknown }).code || "") : "";
-    const details = "details" in error ? String((error as { details?: unknown }).details || "") : "";
-    const hint = "hint" in error ? String((error as { hint?: unknown }).hint || "") : "";
-    const parts = [message, code ? `code=${code}` : "", details ? `details=${details}` : "", hint ? `hint=${hint}` : ""]
-      .filter(Boolean);
-    if (parts.length > 0) return parts.join(" | ");
-  }
-  return "Unknown error";
 };
 
 export async function POST(req: NextRequest) {
@@ -648,6 +634,7 @@ export async function POST(req: NextRequest) {
           visibility,
           category_configs: categoryConfigs,
         });
+      if (error?.code === "23505") throw new RequestError("That username is already taken", 409);
       if (error) throw error;
       return NextResponse.json({ ok: true });
     }
@@ -720,7 +707,7 @@ export async function POST(req: NextRequest) {
         .select("id,user_id")
         .eq("id", habitId)
         .maybeSingle();
-      if (!habit || habit.user_id !== linkedUserId) throw new Error("Not authorized for habit");
+      if (!habit || habit.user_id !== linkedUserId) throw new RequestError("Not authorized for habit", 403);
       const { error } = await supabaseAdmin.from("user_habits").delete().eq("id", habitId);
       if (error) throw error;
       return NextResponse.json({ ok: true });
@@ -736,7 +723,7 @@ export async function POST(req: NextRequest) {
         .select("id,user_id")
         .eq("id", habitId)
         .maybeSingle();
-      if (!habit || habit.user_id !== linkedUserId) throw new Error("Not authorized for habit log");
+      if (!habit || habit.user_id !== linkedUserId) throw new RequestError("Not authorized for habit log", 403);
 
       if (completed) {
         const { error } = await supabaseAdmin.from("habit_logs").upsert(
@@ -797,8 +784,6 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
   } catch (error) {
-    const message = extractErrorMessage(error);
-    console.error("[social/write] request failed:", message, error);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return errorResponse("social/write", error);
   }
 }

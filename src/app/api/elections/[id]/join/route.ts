@@ -1,3 +1,4 @@
+import { errorResponse } from "@/lib/api-error";
 import { store } from "@/lib/election/store";
 import { NextResponse } from "next/server";
 
@@ -23,8 +24,7 @@ export async function POST(
         }
 
         return NextResponse.json({ success: true });
-    } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : "Internal Error";
-        return NextResponse.json({ error: message }, { status: 500 });
+    } catch (error) {
+        return errorResponse("elections/join", error);
     }
 }

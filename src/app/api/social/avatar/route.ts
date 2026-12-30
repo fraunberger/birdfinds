@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
+import { errorResponse, RequestError } from "@/lib/api-error";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { getOrCreateLinkedSupabaseUser } from "@/lib/social-prototype/server-auth";
 import { rateLimit } from "@/lib/rate-limit";
@@ -21,10 +22,9 @@ async function resolveAvatarOwnerId(): Promise<string> {
     const linkedUserId = await getOrCreateLinkedSupabaseUser();
     if (linkedUserId) return linkedUserId;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error("[avatar] link resolution failed:", message);
+    console.error("[avatar] link resolution failed:", error);
   }
-  throw new Error("Account link is still initializing. Please try again.");
+  throw new RequestError("Account link is still initializing. Please try again.", 503);
 }
 
 async function ensureAvatarsBucket() {
@@ -67,7 +67,7 @@ export async function POST(req: Request) {
     await ensureAvatarsBucket();
 
     const fileExt = mimeExtMap[contentType] || "jpg";
-    const filePath = `${ownerId}/avatar-${Date.now()}.${fileExt}`;
+    const filePath = `${ownerId}/avatar-${crypto.randomUUID()}.${fileExt}`;
     const supabaseAdmin = getSupabaseAdmin();
 
     let { data, error } = await supabaseAdmin.storage
@@ -82,12 +82,7 @@ export async function POST(req: Request) {
       error = retry.error;
     }
 
-    if (error || !data?.token) {
-      return NextResponse.json(
-        { error: `Failed to create signed upload: ${error?.message || "Unknown error"}` },
-        { status: 500 }
-      );
-    }
+    if (error || !data?.token) throw error || new Error("Signed upload came back without a token");
 
     const { data: publicUrlData } = supabaseAdmin.storage.from("avatars").getPublicUrl(filePath);
     return NextResponse.json({
@@ -97,9 +92,6 @@ export async function POST(req: Request) {
       contentType,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown upload error";
-    const lower = message.toLowerCase();
-    const retryable = lower.includes("initializing") || lower.includes("link");
-    return NextResponse.json({ error: `Avatar route error: ${message}` }, { status: retryable ? 503 : 500 });
+    return errorResponse("social/avatar", error);
   }
 }
