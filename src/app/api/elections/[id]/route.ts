@@ -41,8 +41,8 @@ export async function GET(
         }
     }
 
-    const shouldHideRankings = ballotVisibility === "secret" && status === "completed";
-    const safeVotes = shouldHideRankings
+    // Who has voted is no secret, but on a secret ballot how they voted always is.
+    const safeVotes = ballotVisibility === "secret"
         ? election.votes.map((vote) => ({ ...vote, rankings: [] }))
         : election.votes;
     const ballots = status === "completed" && ballotVisibility === "open"

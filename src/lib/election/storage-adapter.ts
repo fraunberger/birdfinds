@@ -2,7 +2,7 @@
 import { Election } from "./types";
 import { kv } from "@vercel/kv";
 import { createClient } from "redis";
-import { supabase } from "@/lib/supabase";
+import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import fs from "fs";
 import path from "path";
 
@@ -20,7 +20,7 @@ export class SupabaseAdapter implements StorageAdapter {
 
     async getElection(id: string): Promise<Election | undefined> {
         try {
-            const { data, error } = await supabase
+            const { data, error } = await getSupabaseAdmin()
                 .from("elections")
                 .select("data")
                 .eq("id", id)
@@ -40,7 +40,7 @@ export class SupabaseAdapter implements StorageAdapter {
 
     async saveElection(election: Election): Promise<void> {
         try {
-            const { error } = await supabase
+            const { error } = await getSupabaseAdmin()
                 .from("elections")
                 .upsert({ id: election.id, data: election, updated_at: new Date().toISOString() });
 
@@ -54,7 +54,7 @@ export class SupabaseAdapter implements StorageAdapter {
 
     async getAllElections(): Promise<Election[]> {
         try {
-            const { data, error } = await supabase
+            const { data, error } = await getSupabaseAdmin()
                 .from("elections")
                 .select("data");
 
@@ -71,7 +71,7 @@ export class SupabaseAdapter implements StorageAdapter {
 
     async deleteElection(id: string): Promise<void> {
         try {
-            await supabase.from("elections").delete().eq("id", id);
+            await getSupabaseAdmin().from("elections").delete().eq("id", id);
         } catch (e) {
             console.error("Supabase Delete Error:", e);
         }
@@ -255,7 +255,8 @@ export class FileAdapter implements StorageAdapter {
 // Factory to choose the right adapter
 export function getAdapter(): StorageAdapter {
     // 0. Supabase (Top Priority)
-    if (process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
+    // Elections hold their codeword and ballots, so only the server may read them.
+    if (process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) {
         return new SupabaseAdapter();
     }
 
