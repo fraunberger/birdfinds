@@ -6,11 +6,6 @@ interface ClerkLinkRow {
   supabase_user_id: string;
 }
 
-interface UserProfileRow {
-  id: string;
-  username: string;
-}
-
 const SOCIAL_AUTH_DEBUG = process.env.SOCIAL_AUTH_DEBUG === "1";
 const logAuthDebug = (message: string, meta?: Record<string, unknown>) => {
   if (!SOCIAL_AUTH_DEBUG) return;
@@ -23,19 +18,15 @@ const usernameFromEmail = (email?: string | null) => {
   return local || null;
 };
 
-const normalizeHandle = (value?: string | null) =>
-  (value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-
+/** Their Clerk username, and an email address Clerk has verified is theirs. */
 async function getClerkUserIdentity(clerkUserId: string) {
   const client = await clerkClient();
   const user = await client.users.getUser(clerkUserId);
-  const primaryEmail =
-    user.primaryEmailAddress?.emailAddress
-    ?? user.emailAddresses?.[0]?.emailAddress
-    ?? null;
+  const verified = user.emailAddresses.filter((e) => e.verification?.status === "verified");
+  const email = verified.find((e) => e.id === user.primaryEmailAddressId) ?? verified[0];
   return {
     username: user.username || null,
-    email: primaryEmail,
+    email: email?.emailAddress ?? null,
   };
 }
 
@@ -67,21 +58,6 @@ async function buildUniqueUsername(base: string) {
     candidate = `${cleanBase}_${suffix}`;
     suffix += 1;
   }
-}
-
-async function findProfileByNormalizedUsername(candidates: string[]) {
-  const normalizedCandidates = Array.from(
-    new Set(candidates.map((c) => normalizeHandle(c)).filter(Boolean))
-  );
-  if (normalizedCandidates.length === 0) return null;
-
-  const supabaseAdmin = getSupabaseAdmin();
-  const { data, error } = await supabaseAdmin.rpc(
-    "find_profile_by_normalized_username",
-    { candidates: normalizedCandidates }
-  );
-  if (error || !data || (data as UserProfileRow[]).length === 0) return null;
-  return (data as UserProfileRow[])[0];
 }
 
 async function ensureProfileForUser(userId: string, username: string) {
@@ -117,6 +93,32 @@ async function findSupabaseAuthUserIdByEmail(email: string): Promise<string | nu
   return (data as string) || null;
 }
 
+async function findOrCreateSupabaseAuthUser(email: string) {
+  const existing = await findSupabaseAuthUserIdByEmail(email);
+  if (existing) return existing;
+  try {
+    return await createSupabaseAuthUser(email);
+  } catch (error) {
+    // Two first requests can arrive together; the slower one uses the user the other made.
+    const message = error instanceof Error ? error.message.toLowerCase() : "";
+    const madeMeanwhile = message.includes("already been registered")
+      ? await findSupabaseAuthUserIdByEmail(email)
+      : null;
+    if (!madeMeanwhile) throw error;
+    return madeMeanwhile;
+  }
+}
+
+async function isLinkedToSomeoneElse(supabaseUserId: string, clerkUserId: string) {
+  const { data, error } = await getSupabaseAdmin()
+    .from("clerk_user_links")
+    .select("clerk_user_id")
+    .eq("supabase_user_id", supabaseUserId)
+    .maybeSingle<Pick<ClerkLinkRow, "clerk_user_id">>();
+  if (error) throw error;
+  return Boolean(data && data.clerk_user_id !== clerkUserId);
+}
+
 const isSupabaseLinkUniqueConflict = (error: unknown) => {
   if (!error || typeof error !== "object") return false;
   const code = "code" in error ? String((error as { code?: unknown }).code || "") : "";
@@ -133,11 +135,13 @@ export async function getOrCreateLinkedSupabaseUser() {
   const { userId: clerkUserId } = await auth();
   if (!clerkUserId) return null;
 
-  const { data: existingLink } = await supabaseAdmin
+  const { data: existingLink, error: lookupError } = await supabaseAdmin
     .from("clerk_user_links")
     .select("clerk_user_id, supabase_user_id")
     .eq("clerk_user_id", clerkUserId)
     .maybeSingle<ClerkLinkRow>();
+  // A failed lookup isn't a new user: carrying on would start them an empty profile.
+  if (lookupError) throw lookupError;
 
   if (existingLink?.supabase_user_id) {
     logAuthDebug("existing link found", {
@@ -149,70 +153,30 @@ export async function getOrCreateLinkedSupabaseUser() {
   }
 
   const { username: clerkUsername, email } = await getClerkUserIdentity(clerkUserId);
-  const candidates = [clerkUsername, usernameFromEmail(email)].filter(Boolean) as string[];
   logAuthDebug("no existing link; resolving identity", {
     clerkUserId,
     clerkUsername: clerkUsername || null,
-    hasEmail: Boolean(email),
-    candidates,
+    hasVerifiedEmail: Boolean(email),
   });
 
-  let matchedProfile: UserProfileRow | null = null;
-  if (candidates.length > 0) {
-    const { data } = await supabaseAdmin
-      .from("user_profiles")
-      .select("id, username")
-      .in("username", candidates)
-      .limit(1)
-      .maybeSingle<UserProfileRow>();
-    matchedProfile = data || null;
+  // Someone with a profile from before Clerk gets it back by signing in with the same
+  // email. Never match on usernames: anyone can sign up with any name that's free in Clerk.
+  let supabaseUserId = email ? await findOrCreateSupabaseAuthUser(email) : null;
+  if (!supabaseUserId || (await isLinkedToSomeoneElse(supabaseUserId, clerkUserId))) {
+    // No verified email, or another account got there first: start them a new profile.
+    supabaseUserId = await findOrCreateSupabaseAuthUser(`clerk_${clerkUserId}@users.birdfinds.local`);
   }
+  logAuthDebug("resolved supabase auth user", { clerkUserId, supabaseUserId });
 
-  if (!matchedProfile) {
-    matchedProfile = await findProfileByNormalizedUsername(candidates);
-  }
-
-  let supabaseUserId = matchedProfile?.id || null;
-  const resolvedUsername = matchedProfile?.username || clerkUsername || usernameFromEmail(email) || `user-${clerkUserId.slice(0, 8)}`;
-  const targetEmail = email || null;
-
-  if (!supabaseUserId) {
-    try {
-      supabaseUserId = await createSupabaseAuthUser(
-        targetEmail || `clerk_${clerkUserId}@users.birdfinds.local`
-      );
-      logAuthDebug("created supabase auth user", {
-        clerkUserId,
-        supabaseUserId,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message.toLowerCase() : "";
-      if (message.includes("already been registered")) {
-        supabaseUserId = await findSupabaseAuthUserIdByEmail(
-          targetEmail || `clerk_${clerkUserId}@users.birdfinds.local`
-        );
-        logAuthDebug("resolved supabase auth user by email fallback", {
-          clerkUserId,
-          supabaseUserId: supabaseUserId || null,
-        });
-      }
-      if (!supabaseUserId) throw error;
-    }
-  } else {
-    logAuthDebug("matched existing profile for linking", {
-      clerkUserId,
-      supabaseUserId,
-      matchedUsername: matchedProfile?.username || null,
-    });
-  }
-
+  const resolvedUsername = clerkUsername || usernameFromEmail(email) || `user-${clerkUserId.slice(0, 8)}`;
   await ensureProfileForUser(supabaseUserId, resolvedUsername);
 
   const { error: linkError } = await supabaseAdmin
     .from("clerk_user_links")
     .upsert(
       { clerk_user_id: clerkUserId, supabase_user_id: supabaseUserId },
-      { onConflict: "clerk_user_id" }
+      // Never repoint an existing link; it may be one the owner made by hand.
+      { onConflict: "clerk_user_id", ignoreDuplicates: true }
     );
   if (linkError) {
     if (!isSupabaseLinkUniqueConflict(linkError)) throw linkError;

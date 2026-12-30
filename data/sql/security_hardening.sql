@@ -27,3 +27,7 @@ where id = 'avatars';
 update storage.buckets
 set allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']
 where id = 'photos';
+
+-- Check: signing in needs the first function to find profiles from before Clerk. No rows means it's there.
+select 'Run create_find_auth_user_by_email.sql, then this file again' as missing
+where to_regprocedure('public.find_auth_user_by_email(text)') is null;

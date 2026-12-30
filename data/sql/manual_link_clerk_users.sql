@@ -3,8 +3,14 @@
 
 begin;
 
--- Optional sanity: view existing profiles
--- select id, username from public.user_profiles order by username;
+-- Profiles from before Clerk that nobody has signed in to since. Signing in with a verified
+-- email that matches `email` links one automatically; link any others below.
+-- select p.id, p.username, u.email
+-- from public.user_profiles p
+-- join auth.users u on u.id = p.id
+-- left join public.clerk_user_links l on l.supabase_user_id = p.id
+-- where l.supabase_user_id is null
+-- order by p.username;
 
 insert into public.clerk_user_links (clerk_user_id, supabase_user_id)
 values
@@ -20,12 +26,15 @@ set supabase_user_id = excluded.supabase_user_id;
 
 commit;
 
--- Verify linked users
+-- Verify linked users: each Clerk user should have the email shown for their profile,
+-- unless you linked them by hand (or it ends in @users.birdfinds.local).
 select
   l.clerk_user_id,
   l.supabase_user_id,
-  p.username
+  p.username,
+  u.email
 from public.clerk_user_links l
 left join public.user_profiles p on p.id = l.supabase_user_id
+left join auth.users u on u.id = l.supabase_user_id
 order by p.username nulls last, l.clerk_user_id;
 

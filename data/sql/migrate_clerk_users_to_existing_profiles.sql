@@ -6,6 +6,9 @@
 -- 2) Paste rows into the INSERT block below.
 -- 3) Run this script.
 -- 4) Check the final SELECTs for unmatched users.
+--
+-- It matches on usernames, which anyone can choose when they sign up. Only paste in
+-- people you know are the owners of the profiles they'll match.
 
 begin;
 
