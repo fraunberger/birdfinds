@@ -5,10 +5,10 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "BirdFinds",
-  description: "Discover the world of birds.",
+  description: "BirdFinds is a social journal for logging the movies, shows, books, music and restaurants you find, and sharing them with friends.",
   openGraph: {
     title: "BirdFinds",
-    description: "Discover the world of birds.",
+    description: "BirdFinds is a social journal for logging the movies, shows, books, music and restaurants you find, and sharing them with friends.",
     siteName: "BirdFinds",
     type: "website",
   },
