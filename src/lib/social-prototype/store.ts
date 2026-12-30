@@ -390,7 +390,7 @@ class SocialStore {
     };
     private listeners = new Set<() => void>();
     private _pollTimer: ReturnType<typeof setInterval> | null = null;
-    private _fetchInFlight: Promise<void> | null = null;
+    private _fetchInFlight: Promise<boolean> | null = null;
     private _lastFetchAt = 0;
     private _postWriteRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -495,14 +495,15 @@ class SocialStore {
         return null;
     }
 
-    async fetchStatuses(options?: { force?: boolean }) {
+    /** Resolves to whether the viewer's own entries are loaded. */
+    async fetchStatuses(options?: { force?: boolean }): Promise<boolean> {
         const force = Boolean(options?.force);
         if (this._fetchInFlight) {
             return this._fetchInFlight;
         }
         const now = Date.now();
         if (!force && this.state.isLoaded && now - this._lastFetchAt < SocialStore.MIN_FETCH_INTERVAL_MS) {
-            return;
+            return this.state.linkedUserId !== null;
         }
         this._lastFetchAt = now;
         this._fetchInFlight = (async () => {
@@ -523,10 +524,12 @@ class SocialStore {
                 };
                 this.syncActiveStatus();
                 this.emit();
+                return feed.viewerId !== null;
             } catch (error) {
                 console.error("Error fetching social data:", error);
                 this.state.isLoaded = true;
                 this.emit();
+                return false;
             } finally {
                 this._fetchInFlight = null;
             }
@@ -585,7 +588,7 @@ class SocialStore {
             }
 
             const id = await this.ensureActiveStatus();
-            await socialWrite('social.status.upsert', { date: this.state.activeDate, content });
+            await socialWrite('social.status.upsert', { date: this.state.activeDate, content, clearText: !content });
             return id;
         } catch (error) {
             console.error("Error updating status:", error);

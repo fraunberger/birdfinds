@@ -195,15 +195,24 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const { data, error } = await supabaseAdmin
+      // Adding a photo or item first makes sure the day has an entry, sending whatever text
+      // the page knows of. A page that couldn't load the entry knows of none, and that
+      // mustn't wipe what's there: only someone clearing the text themselves does.
+      const keepText = !content && !payload.clearText;
+      const { error } = await supabaseAdmin
         .from("social_statuses")
         .upsert(
           { user_id: linkedUserId, date, content },
-          { onConflict: "user_id,date" }
-        )
+          { onConflict: "user_id,date", ignoreDuplicates: keepText }
+        );
+      if (error) throw error;
+      const { data, error: findError } = await supabaseAdmin
+        .from("social_statuses")
         .select("id")
+        .eq("user_id", linkedUserId)
+        .eq("date", date)
         .single();
-      if (error || !data?.id) throw error || new Error("Failed to upsert status");
+      if (findError) throw findError;
       return NextResponse.json({ statusId: data.id });
     }
 

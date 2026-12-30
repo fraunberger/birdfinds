@@ -312,9 +312,10 @@ export function StatusComposer({ userCategories, onEntryModeChange }: StatusComp
         setIsPreparingComposer(true);
         try {
             // Force fresh account + status hydration before exposing table entry actions.
-            await refresh();
-        } catch (error) {
-            pushToast({ message: `Failed to refresh composer context: ${getErrorMessage(error)}`, tone: 'error' });
+            // Without it the composer opens blank, and saving could replace today's entry.
+            const loaded = await refresh();
+            if (!loaded) pushToast({ message: "Couldn't load your entries. Please try again.", tone: 'error' });
+            return loaded;
         } finally {
             setIsPreparingComposer(false);
         }
@@ -735,7 +736,7 @@ export function StatusComposer({ userCategories, onEntryModeChange }: StatusComp
                         onClick={async () => {
                             const next = !isExpanded;
                             if (next) {
-                                await prepareComposerForEntry();
+                                if (!(await prepareComposerForEntry())) return;
                                 if (user?.id && !hasCompletedComposerOnboarding(user.id) && !hasPublishedPost && !statuses.some(s => s.published)) {
                                     setShowComposerOnboarding(true);
                                 }
