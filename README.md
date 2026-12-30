@@ -38,11 +38,11 @@ npm install
 # Clerk (required for auth UI)
 NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=YOUR_PUBLISHABLE_KEY
 CLERK_SECRET_KEY=YOUR_SECRET_KEY
-SUPABASE_SERVICE_ROLE_KEY=YOUR_SUPABASE_SERVICE_ROLE_KEY
 
-# Optional (used by election storage adapter when present)
+# Supabase (required for the social site; elections use it too when present)
 NEXT_PUBLIC_SUPABASE_URL=
-NEXT_PUBLIC_SUPABASE_ANON_KEY=
+SUPABASE_SERVICE_ROLE_KEY=YOUR_SUPABASE_SERVICE_ROLE_KEY
+NEXT_PUBLIC_SUPABASE_ANON_KEY= # the browser only uploads photos with this
 
 # Optional alternatives for election storage
 KV_REST_API_URL=
@@ -65,15 +65,23 @@ npm run dev
 
 `src/lib/security-headers.ts` sends a Content-Security-Policy with every page. If you add a third-party script or embed, or call a new API from the browser, add its host there or browsers will block it.
 
+## Who Can See What
+
+The browser never reads the database itself. It asks `/api/social/read`, which applies the one visibility rule in `src/lib/social-prototype/visibility.ts` (public, accounts only, private) and leaves out drafts and hidden posts. Any new route that returns someone's posts or profile should go through `visibleProfiles` in `src/lib/social-prototype/server-read.ts`.
+
+A new sign-in gets a new profile, unless its verified email matches a profile from before Clerk. `data/sql/manual_link_clerk_users.sql` lists old profiles nobody has claimed and links them by hand.
+
 ## Clerk + Social Write Migration
 
 Run these SQL files in Supabase SQL Editor:
 
 1. `data/sql/create_clerk_user_links.sql`
-2. `data/sql/add_user_profile_category_configs.sql`
-3. `data/sql/transfer_birdfinds_mike_to_michael_fraunberger.sql` (if migrating existing posts)
-4. `data/sql/add_profile_visibility.sql`
-5. `data/sql/security_hardening.sql` (last: it locks down functions the other scripts create)
+2. `data/sql/create_find_auth_user_by_email.sql`
+3. `data/sql/add_user_profile_category_configs.sql`
+4. `data/sql/transfer_birdfinds_mike_to_michael_fraunberger.sql` (if migrating existing posts)
+5. `data/sql/add_profile_visibility.sql`
+6. `data/sql/security_hardening.sql` (after the scripts above: it locks down functions they create)
+7. `data/sql/lock_down_tables.sql` (last, and only once a version of the site with `/api/social/read` is live)
 
 ## Clerk Production Cutover + User Migration
 

@@ -7,8 +7,8 @@ import Image from "next/image";
 import { ProfilePage } from "@/components/social-prototype/ProfilePage";
 import { AccountMenu } from "@/components/social-prototype/AccountMenu";
 import { HeaderSearch } from "@/components/social-prototype/HeaderSearch";
-import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
+import { socialRead } from "@/lib/social-prototype/social-read";
 import { useUserProfile } from "@/lib/social-prototype/store";
 
 const getRouteSegment = (value: string | string[] | undefined) => {
@@ -53,32 +53,11 @@ export default function PilePage({
         return;
       }
 
-      const byId = await supabase
-        .from("user_profiles")
-        .select("id, username")
-        .eq("id", routeValue)
-        .limit(1);
-      if (mounted && byId.data && byId.data.length > 0) {
-        setResolvedUser(byId.data[0].id);
-        setLoading(false);
-        return;
-      }
-
-      const byName = await supabase
-        .from("user_profiles")
-        .select("id, username")
-        .ilike("username", routeValue)
-        .limit(1);
-      if (mounted && byName.data && byName.data.length > 0) {
-        setResolvedUser(byName.data[0].id);
-        setLoading(false);
-        return;
-      }
-
-      if (mounted) {
-        setNotFound(true);
-        setLoading(false);
-      }
+      const found = await socialRead("profile", { user: routeValue }).catch(() => null);
+      if (!mounted) return;
+      if (found?.profile) setResolvedUser(found.profile.id);
+      else setNotFound(true);
+      setLoading(false);
     };
     run();
     return () => {
@@ -87,16 +66,8 @@ export default function PilePage({
   }, [routeUser, user?.id, profile?.id]);
 
   const handleClickProfile = async (userId: string) => {
-    const { data } = await supabase
-      .from("user_profiles")
-      .select("username")
-      .eq("id", userId)
-      .single();
-    if (data?.username) {
-      router.push(`/pile/${encodeURIComponent(data.username)}`);
-      return;
-    }
-    router.push(`/pile/${encodeURIComponent(userId)}`);
+    const found = await socialRead("profile", { user: userId }).catch(() => null);
+    router.push(`/pile/${encodeURIComponent(found?.profile?.username || userId)}`);
   };
 
   if (loading) {

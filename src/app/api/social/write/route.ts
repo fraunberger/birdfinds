@@ -3,6 +3,7 @@ import { auth, getAuth } from "@clerk/nextjs/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { errorResponse, RequestError } from "@/lib/api-error";
 import { getOrCreateLinkedSupabaseUser } from "@/lib/social-prototype/server-auth";
+import { visibleProfiles } from "@/lib/social-prototype/server-read";
 import { isSocialAdmin } from "@/lib/social-prototype/admin-auth";
 import { rateLimit } from "@/lib/rate-limit";
 import { parseItemMeta, getItemExternalIdentityKey } from "@/lib/social-prototype/item-meta";
@@ -487,11 +488,14 @@ export async function POST(req: NextRequest) {
       }
       const { data: status } = await supabaseAdmin
         .from("social_statuses")
-        .select("id,published")
+        .select("user_id")
         .eq("id", statusId)
+        .eq("published", true)
+        .is("deleted_at", null)
         .maybeSingle();
-      if (!status?.id) return NextResponse.json({ error: "Status not found" }, { status: 404 });
-      if (!status.published) return NextResponse.json({ error: "Cannot comment on unpublished status" }, { status: 400 });
+      const viewer = { id: linkedUserId, signedIn: true };
+      const canSee = status && (await visibleProfiles([status.user_id], viewer)).has(status.user_id);
+      if (!canSee) return NextResponse.json({ error: "Status not found" }, { status: 404 });
       const { error } = await supabaseAdmin.from("social_comments").insert({
         status_id: statusId,
         user_id: linkedUserId,

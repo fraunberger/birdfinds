@@ -1,11 +1,16 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
+import { errorResponse } from "@/lib/api-error";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { getOrCreateLinkedSupabaseUser } from "@/lib/social-prototype/server-auth";
+import { rowsByIds, usernamesOf, visibleProfiles } from "@/lib/social-prototype/server-read";
+
+const MAX_NOTIFICATIONS = 80;
 
 interface StatusRow {
   id: string;
   date: string;
+  user_id: string;
 }
 
 interface CommentRow {
@@ -14,11 +19,6 @@ interface CommentRow {
   user_id: string;
   content: string;
   created_at: string;
-}
-
-interface ProfileRow {
-  id: string;
-  username: string;
 }
 
 export async function GET() {
@@ -46,7 +46,7 @@ export async function GET() {
     // --- Notifications for the user's own posts ---
     const { data: ownStatuses, error: statusError } = await supabaseAdmin
       .from("social_statuses")
-      .select("id,date")
+      .select("id,date,user_id")
       .eq("user_id", linkedUserId)
       .is("deleted_at", null)
       .order("created_at", { ascending: false })
@@ -56,8 +56,6 @@ export async function GET() {
 
     const ownStatusRows = (ownStatuses || []) as StatusRow[];
     const ownStatusIds = ownStatusRows.map((row) => row.id);
-    const statusDateById = new Map(ownStatusRows.map((row) => [row.id, row.date]));
-
     // --- Notifications for posts the user has commented on (but doesn't own) ---
     const { data: myCommentedStatuses } = await supabaseAdmin
       .from("social_comments")
@@ -73,73 +71,55 @@ export async function GET() {
       ),
     );
 
-    // Collect comments from both buckets.
-    const allStatusIds = [...ownStatusIds, ...commentedStatusIds];
-    if (allStatusIds.length === 0) {
-      return NextResponse.json({ notifications: [], seenBefore });
-    }
-
-    const { data: comments, error: commentError } = await supabaseAdmin
-      .from("social_comments")
-      .select("id,status_id,user_id,content,created_at")
-      .in("status_id", allStatusIds)
-      .neq("user_id", linkedUserId)
-      .is("deleted_at", null)
-      .order("created_at", { ascending: false })
-      .limit(80);
-    if (commentError) throw commentError;
-
-    const commentRows = (comments || []) as CommentRow[];
-    if (commentRows.length === 0) {
-      return NextResponse.json({ notifications: [], seenBefore });
-    }
-
-    // Fetch statuses for commented-on posts so we can surface the date.
-    let commentedStatusDateById = new Map<string, string>();
-    if (commentedStatusIds.length > 0) {
-      const { data: commentedStatusRows } = await supabaseAdmin
+    // Not ones that have since been hidden, unpublished or made private.
+    const commentedStatuses = await rowsByIds<StatusRow>(commentedStatusIds, (batch) =>
+      supabaseAdmin
         .from("social_statuses")
-        .select("id,date")
-        .in("id", commentedStatusIds)
-        .is("deleted_at", null);
-      commentedStatusDateById = new Map(
-        ((commentedStatusRows || []) as StatusRow[]).map((row) => [row.id, row.date]),
-      );
-    }
-
-    const commenterIds = Array.from(new Set(commentRows.map((row) => row.user_id)));
-    const { data: commenterProfiles } = commenterIds.length
-      ? await supabaseAdmin
-          .from("user_profiles")
-          .select("id,username")
-          .in("id", commenterIds)
-      : { data: [] as ProfileRow[] };
-
-    const usernameById = new Map<string, string>(
-      ((commenterProfiles || []) as ProfileRow[]).map((row) => [row.id, row.username]),
+        .select("id,date,user_id")
+        .in("id", batch)
+        .eq("published", true)
+        .is("deleted_at", null),
+    );
+    const authors = await visibleProfiles(
+      commentedStatuses.map((row) => row.user_id),
+      { id: linkedUserId, signedIn: true },
     );
 
-    const ownStatusIdSet = new Set(ownStatusIds);
-    const notifications = commentRows.map((row) => ({
+    // Collect comments from both buckets.
+    const statusById = new Map(
+      [...ownStatusRows, ...commentedStatuses.filter((row) => authors.has(row.user_id))].map((row) => [row.id, row]),
+    );
+    const comments = await rowsByIds<CommentRow>([...statusById.keys()], (batch) =>
+      supabaseAdmin
+        .from("social_comments")
+        .select("id,status_id,user_id,content,created_at")
+        .in("status_id", batch)
+        .neq("user_id", linkedUserId)
+        .is("deleted_at", null)
+        .order("created_at", { ascending: false })
+        .limit(MAX_NOTIFICATIONS),
+    );
+    const newest = comments
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      .slice(0, MAX_NOTIFICATIONS);
+    const usernames = await usernamesOf(newest.map((row) => row.user_id));
+
+    const notifications = newest.map((row) => ({
       id: row.id,
       statusId: row.status_id,
       fromUserId: row.user_id,
-      fromUsername: usernameById.get(row.user_id) || "Unknown",
+      fromUsername: usernames.get(row.user_id) || "Unknown",
       content: row.content,
       createdAt: row.created_at,
-      statusDate:
-        statusDateById.get(row.status_id) ||
-        commentedStatusDateById.get(row.status_id) ||
-        null,
+      statusDate: statusById.get(row.status_id)?.date || null,
       // "on_my_post" = comment on a post the user owns
       // "on_commented_post" = comment on a post the user also commented on
-      type: ownStatusIdSet.has(row.status_id) ? "on_my_post" : "on_commented_post",
+      type: statusById.get(row.status_id)?.user_id === linkedUserId ? "on_my_post" : "on_commented_post",
     }));
 
     return NextResponse.json({ notifications, seenBefore });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return errorResponse("social/notifications", error);
   }
 }
 
@@ -167,7 +147,6 @@ export async function POST() {
     if (error) throw error;
     return NextResponse.json({ seenBefore: now });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return errorResponse("social/notifications", error);
   }
 }

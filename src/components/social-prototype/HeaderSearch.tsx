@@ -3,19 +3,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Search } from "lucide-react";
-import { supabase } from "@/lib/supabase";
+import { socialRead } from "@/lib/social-prototype/social-read";
 import { buildItemPath, getCanonicalItemSlug, hasItemAggregatePage } from "@/lib/social-prototype/items";
 
 interface UserHit {
   id: string;
   username: string;
   score?: number;
-}
-
-interface RawItemHit {
-  category: string;
-  title: string;
-  subtitle?: string | null;
 }
 
 interface ItemHit {
@@ -122,30 +116,21 @@ export function HeaderSearch() {
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       setLoading(true);
-      const [userRes, itemRes] = await Promise.all([
-        supabase
-          .from("user_profiles")
-          .select("id,username")
-          .ilike("username", `%${q}%`)
-          .limit(20),
-        supabase
-          .from("social_items")
-          .select("category,title,subtitle")
-          .or(`title.ilike.%${q}%,subtitle.ilike.%${q}%`)
-          .limit(50),
-      ]);
+      const found = await socialRead("search", { q }).catch((error) => {
+        console.error("Search failed:", error);
+        return { users: [], items: [] };
+      });
 
       if (cancelled) return;
 
-      const userHits = ((userRes.data || []) as UserHit[])
+      const userHits: UserHit[] = found.users
         .map((candidate) => ({ ...candidate, score: fuzzyScore(candidate.username, q) }))
         .filter((candidate) => (candidate.score || 0) >= 45)
         .sort((a, b) => (b.score || 0) - (a.score || 0))
         .slice(0, 8);
-      const rawItems = (itemRes.data || []) as RawItemHit[];
 
       const deduped = new Map<string, ItemHit>();
-      rawItems
+      found.items
         .filter((row) => hasItemAggregatePage(row.category))
         .forEach((row) => {
           const canonicalSlug = getCanonicalItemSlug(row.category, row.title, row.subtitle || undefined);

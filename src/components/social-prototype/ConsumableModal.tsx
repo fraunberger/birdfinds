@@ -29,9 +29,12 @@ export type { ConsumableModalProps, ConsumableModalHandle } from './consumable-m
 
 export function ConsumableModal({ isOpen, onClose, onSave, onSaveBatch, onDelete, onEdit, initialCategory = 'movie', initialTitle, existingItem, readOnly = false, allUserItems, sourceUserId, stayOpenAfterSave = false, modalRef, tvGroup }: ConsumableModalProps) {
     const { user } = useAuth();
-    const { savedItems, toggleSaveItem, getAllItemsByCategory } = useSocialStore();
+    const { savedItems, toggleSaveItem, getAllItemsByCategory, profiles } = useSocialStore();
     const isSaved = useMemo(() => existingItem ? savedItems.some(s => s.itemId === existingItem.id) : false, [savedItems, existingItem]);
-    const { profile: sourceProfile } = usePublicProfile(sourceUserId || '');
+    // Every post in the feed has one of these, closed: only look up an author the feed didn't bring.
+    const feedAuthor = sourceUserId ? profiles[sourceUserId] : undefined;
+    const { profile: otherAuthor } = usePublicProfile((isOpen && !feedAuthor && sourceUserId) || '');
+    const sourceProfile = feedAuthor ?? otherAuthor;
     const [draft, setDraft] = useState<ModalDraft>(() => buildInitialDraft(initialCategory, existingItem, initialTitle));
     const { category, title, subtitle, rating, notes } = draft;
     const parsedMeta = parseItemMeta(draft.image);

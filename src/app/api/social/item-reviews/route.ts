@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@clerk/nextjs/server";
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { matchesItemRoute } from "@/lib/social-prototype/items";
 import { getItemExternalIdentityKey } from "@/lib/social-prototype/item-meta";
 import { getCategoryDef } from "@/lib/social-prototype/categories";
-import { getOrCreateLinkedSupabaseUser } from "@/lib/social-prototype/server-auth";
+import { getViewer, visibleProfiles } from "@/lib/social-prototype/server-read";
 import { getClientIp, rateLimit } from "@/lib/rate-limit";
 
 interface ItemRow {
@@ -24,13 +23,6 @@ interface StatusRow {
   published: boolean;
   created_at: string;
   deleted_at: string | null;
-}
-
-interface ProfileRow {
-  id: string;
-  username: string;
-  visibility: "public" | "accounts" | "private" | null;
-  is_private: boolean | null;
 }
 
 export async function GET(req: NextRequest) {
@@ -54,9 +46,6 @@ export async function GET(req: NextRequest) {
   }
 
   const supabaseAdmin = getSupabaseAdmin();
-  const { userId: clerkUserId } = await auth();
-  const linkedViewerId = clerkUserId ? await getOrCreateLinkedSupabaseUser() : null;
-  const signedInViewer = Boolean(clerkUserId);
 
   // Step 1: Fetch items for this category (bounded)
   const { data: items } = await supabaseAdmin
@@ -115,28 +104,17 @@ export async function GET(req: NextRequest) {
     ((statuses || []) as StatusRow[]).map((s) => [s.id, s])
   );
 
-  // Step 4: Fetch only the profiles we need
-  const userIds = [...new Set(((statuses || []) as StatusRow[]).map((s) => s.user_id))];
-  const profileMap = new Map<string, string>();
-  if (userIds.length > 0) {
-    const { data: profiles } = await supabaseAdmin
-      .from("user_profiles")
-      .select("id, username, visibility, is_private")
-      .in("id", userIds);
-    for (const p of (profiles || []) as ProfileRow[]) {
-      const visibility = p.is_private ? "private" : (p.visibility || "public");
-      if (visibility === "private" && p.id !== linkedViewerId) continue;
-      if (visibility === "accounts" && !signedInViewer && p.id !== linkedViewerId) continue;
-      profileMap.set(p.id, p.username);
-    }
-  }
+  // Step 4: Only authors this visitor may see
+  const authorIds = ((statuses || []) as StatusRow[]).map((s) => s.user_id);
+  const authors = await visibleProfiles(authorIds, await getViewer());
 
   // Step 5: Assemble reviews
   const reviews = matchedItems
     .map((item) => {
       const status = statusMap.get(item.status_id);
       if (!status) return null;
-      if (!profileMap.has(status.user_id)) return null;
+      const author = authors.get(status.user_id);
+      if (!author) return null;
       return {
         item: {
           id: item.id,
@@ -148,7 +126,7 @@ export async function GET(req: NextRequest) {
           image: item.image || undefined,
         },
         userId: status.user_id,
-        username: profileMap.get(status.user_id) || "Unknown",
+        username: author.username || "Unknown",
         createdAt: status.created_at,
       };
     })

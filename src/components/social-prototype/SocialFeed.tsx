@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { useSocialStore, useFollows, UserProfile, Status, normalizeProfileVisibility, FEED_PAGE_SIZE } from '@/lib/social-prototype/store';
+import { useSocialStore, useFollows, UserProfile, Status, FEED_PAGE_SIZE } from '@/lib/social-prototype/store';
 import { useAuth } from '@/lib/auth';
 import { useUserProfile } from '@/lib/social-prototype/store';
 import { StatusCard } from './StatusCard';
-import { supabase } from '@/lib/supabase';
+import { socialRead } from '@/lib/social-prototype/social-read';
+import { canViewProfile } from '@/lib/social-prototype/visibility';
 
 interface SocialFeedProps {
     onClickProfile: (userId: string) => void;
@@ -14,54 +15,12 @@ interface SocialFeedProps {
 export function SocialFeed({ onClickProfile }: SocialFeedProps) {
     const { user } = useAuth();
     const { profile, isAdmin } = useUserProfile();
-    const { allStatuses, setActiveDate, setActiveStatusForEdit, isLoaded } = useSocialStore();
+    const { allStatuses, profiles, setActiveDate, setActiveStatusForEdit, isLoaded } = useSocialStore();
     const { following, follow } = useFollows();
     const [mode, setMode] = useState<'all' | 'following'>('all');
     const [visibleCount, setVisibleCount] = useState(FEED_PAGE_SIZE);
     const [openCommentsStatusId, setOpenCommentsStatusId] = useState<string | null>(null);
-    const [profileCache, setProfileCache] = useState<Record<string, UserProfile>>({});
     const [suggestedUsers, setSuggestedUsers] = useState<UserProfile[]>([]);
-    // Use a ref to track which IDs we've already fetched or are fetching, so we
-    // don't re-trigger the effect every time profileCache state updates.
-    const fetchedIdsRef = useRef<Set<string>>(new Set());
-
-    // Fetch profiles for any new userIds that appear in the feed.
-    // Dependency is only allStatuses + isLoaded — not profileCache — so we avoid
-    // the cascade where setProfileCache → re-render → re-run effect → fetch again.
-    const fetchMissingProfiles = useCallback(async (userIds: string[]) => {
-        const missing = userIds.filter(id => !fetchedIdsRef.current.has(id));
-        if (missing.length === 0) return;
-        missing.forEach(id => fetchedIdsRef.current.add(id));
-
-        const { data } = await supabase
-            .from('user_profiles')
-            .select('id,username,avatar_url,categories,visibility,is_private')
-            .in('id', missing);
-
-        if (data) {
-            setProfileCache((prev) => {
-                const next = { ...prev };
-                data.forEach((p) => {
-                    const visibility = normalizeProfileVisibility(p);
-                    next[p.id] = {
-                        id: p.id,
-                        username: p.username,
-                        avatarUrl: p.avatar_url,
-                        categories: p.categories || [],
-                        visibility,
-                        isPrivate: visibility === 'private',
-                    };
-                });
-                return next;
-            });
-        }
-    }, []);
-
-    useEffect(() => {
-        if (!isLoaded) return;
-        const userIds = [...new Set(allStatuses.map(s => s.userId).filter(Boolean) as string[])];
-        void fetchMissingProfiles(userIds);
-    }, [allStatuses, isLoaded, fetchMissingProfiles]);
 
     const scrollToStatus = useCallback((statusId: string, attemptsLeft = 8) => {
         const target = document.getElementById(`status-${statusId}`);
@@ -105,52 +64,20 @@ export function SocialFeed({ onClickProfile }: SocialFeedProps) {
     useEffect(() => {
         if (!isLoaded || !user || suggestionsLoadedRef.current) return;
         suggestionsLoadedRef.current = true;
-        const fetchSuggestions = async () => {
-            const excluded = new Set([profile?.id, ...following].filter(Boolean) as string[]);
-            const { data } = await supabase
-                .from('user_profiles')
-                .select('id,username,avatar_url,categories,visibility,is_private')
-                .limit(12);
-            const suggestions = (data || [])
-                .filter((profile) => {
-                    const visibility = normalizeProfileVisibility(profile);
-                    if (visibility === 'private') return false;
-                    return !excluded.has(profile.id);
-                })
-                .slice(0, 4)
-                .map((profile) => ({
-                    visibility: normalizeProfileVisibility(profile),
-                    id: profile.id,
-                    username: profile.username,
-                    avatarUrl: profile.avatar_url,
-                    categories: profile.categories || [],
-                    isPrivate: normalizeProfileVisibility(profile) === 'private',
-                } satisfies UserProfile));
-            setSuggestedUsers(suggestions);
-        };
-        fetchSuggestions();
-    }, [isLoaded, user, following, profile?.id]);
+        socialRead('suggestions')
+            .then(({ profiles: suggested }) => setSuggestedUsers(suggested))
+            .catch((error) => console.error('Error fetching suggestions:', error));
+    }, [isLoaded, user]);
 
     if (!isLoaded) {
         return <div className="h-40 bg-neutral-100 mb-4 border border-neutral-300" />;
     }
 
     const linkedUserId = profile?.id || null;
-    const isSignedInViewer = Boolean(user);
-    const canViewProfile = (authorProfile?: UserProfile | null) => {
-        if (!authorProfile) return false;
-        const visibility = authorProfile.visibility || (authorProfile.isPrivate ? 'private' : 'public');
-        if (visibility === 'private') return false;
-        if (visibility === 'accounts') return isSignedInViewer;
-        return true;
-    };
-
-    const publishedStatuses = allStatuses.filter(s => {
-        if (!s.published) return false;
-        if (linkedUserId && s.userId === linkedUserId) return true;
-        const profile = s.userId ? profileCache[s.userId] : null;
-        return canViewProfile(profile);
-    });
+    const viewer = { id: user ? linkedUserId : null, signedIn: Boolean(user) };
+    const publishedStatuses = allStatuses.filter(
+        (s) => s.published && s.userId && canViewProfile(profiles[s.userId], viewer)
+    );
 
     const feedStatuses: Status[] = mode === 'all'
         ? publishedStatuses
@@ -247,7 +174,7 @@ export function SocialFeed({ onClickProfile }: SocialFeedProps) {
                         <StatusCard
                             key={status.id}
                             status={status}
-                            profile={status.userId ? profileCache[status.userId] : null}
+                            profile={status.userId ? profiles[status.userId] : null}
                             onClickProfile={onClickProfile}
                             isOwn={isOwn}
                             isAdmin={isAdmin}

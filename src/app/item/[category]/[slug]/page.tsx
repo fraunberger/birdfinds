@@ -3,20 +3,15 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
-import { supabase } from "@/lib/supabase";
 import { hasItemAggregatePage } from "@/lib/social-prototype/items";
 import { parseItemMeta } from "@/lib/social-prototype/item-meta";
-import { ConsumableItem, getCategoryConfig } from "@/lib/social-prototype/store";
+import { ConsumableItem, getCategoryConfig, useFollows } from "@/lib/social-prototype/store";
 
 interface DisplayReview {
   item: ConsumableItem;
   userId: string;
   username: string;
   createdAt: string;
-}
-
-interface FollowRow {
-  following_id: string;
 }
 
 const getFriendReviewKey = (review: DisplayReview) => {
@@ -64,7 +59,7 @@ export default function ItemPage({
   const [loading, setLoading] = useState(true);
   const [requestedCategory, setRequestedCategory] = useState("");
   const [requestedSlug, setRequestedSlug] = useState("");
-  const [followingIds, setFollowingIds] = useState<string[]>([]);
+  const { following: followingIds } = useFollows();
   const [activeView, setActiveView] = useState<'byEpisode' | 'byUser'>('byEpisode');
   const categoryConfig = getCategoryConfig(requestedCategory);
   const isTvPage = requestedCategory === "tv";
@@ -121,28 +116,6 @@ export default function ItemPage({
       mounted = false;
     };
   }, [routeCategory, routeSlug]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const run = async () => {
-      const response = await fetch("/api/social/me", { cache: "no-store" });
-      if (!response.ok) return;
-      const me = await response.json() as { linkedUserId?: string | null };
-      if (!me?.linkedUserId) return;
-
-      const { data } = await supabase
-        .from("follows")
-        .select("following_id")
-        .eq("follower_id", me.linkedUserId);
-
-      if (cancelled) return;
-      setFollowingIds(((data || []) as FollowRow[]).map((row) => row.following_id));
-    };
-    run();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   // For Pattern A (single entity), show one SSOT card per user (best review wins).
   // For Pattern B (parent-child), all engagements are distinct children — no dedup.

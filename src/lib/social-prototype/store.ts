@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore, useState } from 'react';
 import { supabase } from '@/lib/supabase';
 import { useAuth } from '@/lib/auth';
+import { socialRead } from '@/lib/social-prototype/social-read';
+import { normalizeProfileVisibility, type ProfileVisibility } from '@/lib/social-prototype/visibility';
 import { CATEGORY_DEFINITIONS, getCategoryDef } from '@/lib/social-prototype/categories';
 import type { SsotPattern, CouplingType, RatingScope, CategoryExtra } from '@/lib/social-prototype/categories';
 
@@ -11,7 +13,7 @@ import type { SsotPattern, CouplingType, RatingScope, CategoryExtra } from '@/li
 // ============================================================
 
 export type Category = string;
-export type ProfileVisibility = 'public' | 'accounts' | 'private';
+export type { ProfileVisibility };
 
 export const DEFAULT_CATEGORIES: Category[] = ['movie', 'tv', 'music', 'restaurant', 'location', 'beer', 'cooking', 'exercise', 'podcast', 'book'];
 export const ALL_CATEGORIES: Category[] = DEFAULT_CATEGORIES;
@@ -130,45 +132,19 @@ export interface SavedItem {
     createdAt: number;
 }
 
-interface HabitLogRow {
+export interface HabitLogRow {
     habit_id: string;
     date: string;
     completed: boolean;
     notes?: string;
 }
 
-interface HabitRow {
+export interface HabitRow {
     id: string;
     user_id: string;
     name: string;
     icon: string;
     sort_order: number;
-}
-
-interface FollowRow {
-    following_id: string;
-}
-
-interface CommentRow {
-    id: string;
-    status_id: string;
-    user_id: string;
-    content: string;
-    created_at: string;
-    deleted_at?: string | null;
-}
-
-interface StatusRow {
-    id: string;
-    content: string;
-    date: string;
-    user_id: string;
-    published?: boolean;
-    created_at: string;
-    deleted_at?: string | null;
-    bundled_dates?: unknown[] | null;
-    baby_bird_url?: string | null;
-    photo_url?: string | null;
 }
 
 interface MeResponse {
@@ -190,8 +166,6 @@ interface MeResponse {
 }
 
 export const FEED_PAGE_SIZE = 15;
-const FEED_FETCH_SIZE = FEED_PAGE_SIZE * 2;
-const JOURNAL_PAGE_SIZE = 60;
 // Profile data rarely changes mid-session; a longer TTL avoids re-fetching
 // /api/social/me (2 Supabase queries) on every store operation.
 const LINKED_ME_CACHE_TTL_MS = 60_000;
@@ -323,13 +297,6 @@ export function setActiveCategoryConfigOverrides(overrides?: Record<string, Cate
     ACTIVE_CATEGORY_CONFIG_OVERRIDES = overrides || {};
 }
 
-export function normalizeProfileVisibility(profile?: { visibility?: string | null; is_private?: boolean | null }): ProfileVisibility {
-    if (profile?.is_private) return 'private';
-    if (profile?.visibility === 'accounts') return 'accounts';
-    if (profile?.visibility === 'private') return 'private';
-    return 'public';
-}
-
 const toLabel = (value: string) => {
     const normalized = value.replace(/[_-]+/g, ' ').trim();
     if (!normalized) return 'Category';
@@ -402,8 +369,7 @@ interface SocialState {
     activeStatus: Status | null;
     isLoaded: boolean;
     mutedUsers: string[];
-    feedHasMore: boolean;
-    feedCursor: string | null; // ISO timestamp of the oldest loaded feed status
+    profiles: Record<string, UserProfile>; // authors of allStatuses, by id
     savedItems: SavedItem[];
     allLinkedUserItems: ConsumableItem[];
     linkedUserId: string | null;
@@ -419,8 +385,7 @@ class SocialStore {
         activeStatus: null,
         isLoaded: false,
         mutedUsers: [],
-        feedHasMore: false,
-        feedCursor: null,
+        profiles: {},
         savedItems: [],
     };
     private listeners = new Set<() => void>();
@@ -459,7 +424,7 @@ class SocialStore {
     }
 
     // For editing a specific status that may not be in the local statuses array
-    // (e.g. an older post beyond JOURNAL_PAGE_SIZE). Directly sets activeStatus
+    // (e.g. an older post than the journal loads). Directly sets activeStatus
     // and activeDate, and also inserts/updates the status in the statuses array
     // so that future syncActiveStatus() calls (from polling/refresh) don't clobber
     // it with a blank temp-optimistic.
@@ -482,13 +447,13 @@ class SocialStore {
             activeStatus: null,
             isLoaded: false,
             mutedUsers: [],
-            feedHasMore: false,
-            feedCursor: null,
+            profiles: {},
             savedItems: [],
         };
         this.syncActiveStatus();
         this.emit();
-        return this.fetchStatuses({ force: true });
+        // A read already under way may have been sent before sign-in was known, so don't settle for it.
+        return Promise.resolve(this._fetchInFlight).then(() => this.fetchStatuses({ force: true }));
     }
 
     refresh() {
@@ -542,215 +507,19 @@ class SocialStore {
         this._lastFetchAt = now;
         this._fetchInFlight = (async () => {
             try {
-                const me = await getLinkedMe();
-                const linkedUserId = me.linkedUserId;
-                const statusSelect = 'id,content,date,user_id,published,created_at,deleted_at,bundled_dates,baby_bird_url,photo_url';
-
-                const [journalResp, feedResp, allUserStatusIdsResp] = await Promise.all([
-                    linkedUserId
-                        ? supabase
-                            .from('social_statuses')
-                            .select(statusSelect)
-                            .is('deleted_at', null)
-                            .eq('user_id', linkedUserId)
-                            .order('created_at', { ascending: false })
-                            .limit(JOURNAL_PAGE_SIZE)
-                        : Promise.resolve({ data: [], error: null }),
-                    supabase
-                        .from('social_statuses')
-                        .select(statusSelect)
-                        .is('deleted_at', null)
-                        .eq('published', true)
-                        .order('created_at', { ascending: false })
-                        // Slight over-fetch so filtering still yields a full first page.
-                        .limit(FEED_FETCH_SIZE),
-                    linkedUserId
-                        ? supabase
-                            .from('social_statuses')
-                            .select('id')
-                            .is('deleted_at', null)
-                            .eq('user_id', linkedUserId)
-                        : Promise.resolve({ data: [] as { id: string }[], error: null }),
-                ]);
-                if (journalResp.error) throw journalResp.error;
-                if (feedResp.error) throw feedResp.error;
-
-                const mergedStatusRows = new Map<string, StatusRow>();
-                ((journalResp.data || []) as StatusRow[]).forEach((row) => mergedStatusRows.set(row.id, row));
-                ((feedResp.data || []) as StatusRow[]).forEach((row) => mergedStatusRows.set(row.id, row));
-                const statusRows = Array.from(mergedStatusRows.values());
-                const statusIds = statusRows.map((s) => s.id);
-
-                // Scope items + comments to only fetched status IDs
-                let itemData: Record<string, unknown>[] = [];
-                let comments: CommentRow[] = [];
-                const allUserStatusIds = (allUserStatusIdsResp.data || []).map((s: { id: string }) => s.id);
-
-                const itemSelect = 'id,status_id,category,title,subtitle,rating,notes,image,created_at,consumed_dates';
-
-                // Chunk allUserStatusIds to avoid URL length limits (~8 KB) on the
-                // .in() query parameter. Each UUID is ~37 chars; 100 per chunk ≈ 3.7 KB.
-                const ALL_ITEMS_CHUNK = 100;
-                const allUserStatusChunks: string[][] = [];
-                for (let i = 0; i < allUserStatusIds.length; i += ALL_ITEMS_CHUNK) {
-                    allUserStatusChunks.push(allUserStatusIds.slice(i, i + ALL_ITEMS_CHUNK));
-                }
-
-                const [displayItemsResp, commentsResp, ...allUserItemChunkResps] = await Promise.all([
-                    statusIds.length > 0
-                        ? supabase.from('social_items').select(itemSelect).in('status_id', statusIds)
-                        : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
-                    statusIds.length > 0
-                        ? supabase.from('social_comments').select('id,status_id,user_id,content,created_at,deleted_at').is('deleted_at', null).in('status_id', statusIds)
-                        : Promise.resolve({ data: [] as CommentRow[], error: null }),
-                    ...allUserStatusChunks.map(chunk =>
-                        supabase.from('social_items').select(itemSelect).in('status_id', chunk)
-                    ),
-                ]);
-                if (displayItemsResp.error) throw displayItemsResp.error;
-                itemData = displayItemsResp.data || [];
-                comments = commentsResp.error ? [] : ((commentsResp.data || []) as CommentRow[]);
-                const allUserItemsRaw: Record<string, unknown>[] = allUserItemChunkResps.flatMap(r => r.data || []);
-
-                // Resolve comment author usernames
-                const commentUserIds = Array.from(new Set(comments.map((comment) => comment.user_id)));
-                let commentUsernames = new Map<string, string>();
-                if (commentUserIds.length > 0) {
-                    const { data: commentProfiles } = await supabase
-                        .from('user_profiles')
-                        .select('id,username')
-                        .in('id', commentUserIds);
-                    commentUsernames = new Map(
-                        (commentProfiles || []).map((profile) => [profile.id as string, profile.username as string])
-                    );
-                }
-
-                // Build Map-based lookups instead of nested .filter() (O(n+m) vs O(n×m))
-                const itemsByStatus = new Map<string, typeof itemData>();
-                for (const item of itemData) {
-                    const sid = item.status_id as string;
-                    const list = itemsByStatus.get(sid);
-                    if (list) list.push(item);
-                    else itemsByStatus.set(sid, [item]);
-                }
-
-                const commentsByStatus = new Map<string, CommentRow[]>();
-                for (const comment of comments) {
-                    const sid = comment.status_id;
-                    const list = commentsByStatus.get(sid);
-                    if (list) list.push(comment);
-                    else commentsByStatus.set(sid, [comment]);
-                }
-
-                const combined: Status[] = statusRows.map((s) => ({
-                    id: s.id,
-                    content: s.content,
-                    date: s.date,
-                    userId: s.user_id,
-                    published: s.published ?? false,
-                    createdAt: new Date(s.created_at).getTime(),
-                    bundledDates: Array.isArray(s.bundled_dates) ? s.bundled_dates as string[] : undefined,
-                    babyBirdUrl: s.baby_bird_url ? s.baby_bird_url.split('\n')[0] : undefined,
-                    babyBirdLinkLabel: s.baby_bird_url?.includes('\n') ? s.baby_bird_url.split('\n')[1] : undefined,
-                    photoUrl: s.photo_url || undefined,
-                    items: (itemsByStatus.get(s.id) || [])
-                        .map(i => ({
-                            id: i.id as string,
-                            category: i.category as Category,
-                            title: i.title as string,
-                            subtitle: (i.subtitle as string | null) || undefined,
-                            rating: (i.rating as number | null) ?? undefined,
-                            notes: (i.notes as string | null) || undefined,
-                            image: (i.image as string | null) || undefined,
-                            createdAt: new Date(i.created_at as string).getTime(),
-                            statusDate: s.date,
-                            consumedDates: Array.isArray(i.consumed_dates)
-                                ? (i.consumed_dates as string[]).map((d) => new Date(d).getTime())
-                                : undefined,
-                        })),
-                    comments: (commentsByStatus.get(s.id) || [])
-                        .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
-                        .map((comment) => ({
-                            id: comment.id,
-                            statusId: comment.status_id,
-                            userId: comment.user_id,
-                            username: commentUsernames.get(comment.user_id) || 'Unknown',
-                            content: comment.content,
-                            createdAt: new Date(comment.created_at).getTime(),
-                        })),
-                }));
-
-                // Filter for current user (Journal view). If link resolution fails, never fall back
-                // to global statuses here; that can leak another user's entry into composer.
-                const userStatuses = linkedUserId
-                    ? combined.filter(s => s.userId === linkedUserId).sort((a, b) => b.createdAt - a.createdAt)
-                    : [];
-
-                // Fetch Current User's Muted List
-                const mutedUsers: string[] = Array.isArray(me.profile?.muted_users) ? me.profile.muted_users : [];
-
-                // Fetch Current User's Saved Items
-                let savedItems: SavedItem[] = [];
-                if (linkedUserId) {
-                    const { data: savedData } = await supabase
-                        .from('saved_items')
-                        .select('id,user_id,item_id,category,title,subtitle,image,notes,rating,source_user_id,created_at')
-                        .eq('user_id', linkedUserId)
-                        .order('created_at', { ascending: false });
-                    savedItems = (savedData || []).map((row: Record<string, unknown>) => ({
-                        id: row.id as string,
-                        userId: row.user_id as string,
-                        itemId: row.item_id as string,
-                        category: row.category as Category,
-                        title: row.title as string,
-                        subtitle: (row.subtitle as string | null) || undefined,
-                        image: (row.image as string | null) || undefined,
-                        notes: (row.notes as string | null) || undefined,
-                        rating: (row.rating as number | null) ?? undefined,
-                        sourceUserId: row.source_user_id as string,
-                        createdAt: new Date(row.created_at as string).getTime(),
-                    }));
-                }
-
-                // Filter out muted users from allStatuses (Feed)
-                const visibleStatuses = combined
-                    .filter(s => s.userId && !mutedUsers.includes(s.userId))
-                    .sort((a, b) => b.createdAt - a.createdAt);
-
-                // Determine pagination state: if we got a full page from the feed
-                // query, there are likely more statuses available.
-                const feedHasMore = (feedResp.data || []).length >= FEED_FETCH_SIZE;
-                const feedCursor = visibleStatuses.length > 0
-                    ? new Date(visibleStatuses[visibleStatuses.length - 1].createdAt).toISOString()
-                    : null;
-
-                // Map all linked-user items (from ALL their statuses, no page limit) for
-                // accurate repeat counting and category aggregation.
-                const allLinkedUserItems: ConsumableItem[] = allUserItemsRaw.map(i => ({
-                    id: i.id as string,
-                    category: i.category as Category,
-                    title: i.title as string,
-                    subtitle: (i.subtitle as string | null) || undefined,
-                    rating: (i.rating as number | null) ?? undefined,
-                    notes: (i.notes as string | null) || undefined,
-                    image: (i.image as string | null) || undefined,
-                    createdAt: new Date(i.created_at as string).getTime(),
-                    consumedDates: Array.isArray(i.consumed_dates)
-                        ? (i.consumed_dates as string[]).map((d) => new Date(d).getTime())
-                        : undefined,
-                }));
+                const feed = await socialRead('feed');
 
                 this.state = {
                     ...this.state,
-                    allStatuses: visibleStatuses,
-                    statuses: userStatuses,
-                    mutedUsers,
-                    savedItems,
+                    allStatuses: feed.statuses,
+                    // Only ever the viewer's own: another person's entry must not reach the composer.
+                    statuses: feed.statuses.filter(s => s.userId === feed.viewerId),
+                    profiles: Object.fromEntries(feed.profiles.map(p => [p.id, p])),
+                    mutedUsers: feed.mutedUsers,
+                    savedItems: feed.savedItems,
                     isLoaded: true,
-                    feedHasMore,
-                    feedCursor,
-                    allLinkedUserItems,
-                    linkedUserId: linkedUserId ?? null,
+                    allLinkedUserItems: feed.history,
+                    linkedUserId: feed.viewerId,
                 };
                 this.syncActiveStatus();
                 this.emit();
@@ -785,131 +554,6 @@ class SocialStore {
                 void this.fetchStatuses();
             }
         }, SocialStore.POLL_INTERVAL_MS);
-    }
-
-    /**
-     * Loads the next page of feed statuses using cursor-based pagination.
-     * Appends to `allStatuses` and updates `feedHasMore` / `feedCursor`.
-     * No-op if there are no more pages or a fetch is already in-flight.
-     */
-    async loadMoreFeed(): Promise<void> {
-        const { feedCursor, feedHasMore } = this.state;
-        if (!feedHasMore || !feedCursor || this._fetchInFlight) return;
-
-        const me = await getLinkedMe();
-        const mutedUsers: string[] = Array.isArray(me.profile?.muted_users) ? me.profile.muted_users : [];
-        const statusSelect = 'id,content,date,user_id,published,created_at,deleted_at,bundled_dates,baby_bird_url,baby_bird_link_label,photo_url';
-
-        const { data: nextPage, error } = await supabase
-            .from('social_statuses')
-            .select(statusSelect)
-            .is('deleted_at', null)
-            .eq('published', true)
-            .lt('created_at', feedCursor)           // cursor: only older than current oldest
-            .order('created_at', { ascending: false })
-            .limit(FEED_FETCH_SIZE);
-
-        if (error) { console.error('loadMoreFeed error:', error); return; }
-
-        const newRows = (nextPage || []) as StatusRow[];
-        if (newRows.length === 0) {
-            this.state = { ...this.state, feedHasMore: false };
-            this.emit();
-            return;
-        }
-
-        const statusIds = newRows.map(s => s.id);
-
-        const [{ data: items }, { data: commentData }] = await Promise.all([
-            supabase
-                .from('social_items')
-                .select('id,status_id,category,title,subtitle,rating,notes,image,created_at,consumed_dates')
-                .in('status_id', statusIds),
-            supabase
-                .from('social_comments')
-                .select('id,status_id,user_id,content,created_at,deleted_at')
-                .is('deleted_at', null)
-                .in('status_id', statusIds),
-        ]);
-
-        const comments = (commentData || []) as CommentRow[];
-        const commentUserIds = Array.from(new Set(comments.map(c => c.user_id)));
-        let commentUsernames = new Map<string, string>();
-        if (commentUserIds.length > 0) {
-            const { data: profiles } = await supabase
-                .from('user_profiles')
-                .select('id,username')
-                .in('id', commentUserIds);
-            commentUsernames = new Map(
-                (profiles || []).map(p => [p.id as string, p.username as string])
-            );
-        }
-
-        const itemsByStatus = new Map<string, Record<string, unknown>[]>();
-        for (const item of (items || [])) {
-            const sid = (item as Record<string, unknown>).status_id as string;
-            const list = itemsByStatus.get(sid);
-            if (list) list.push(item as Record<string, unknown>);
-            else itemsByStatus.set(sid, [item as Record<string, unknown>]);
-        }
-
-        const commentsByStatus = new Map<string, CommentRow[]>();
-        for (const c of comments) {
-            const list = commentsByStatus.get(c.status_id);
-            if (list) list.push(c);
-            else commentsByStatus.set(c.status_id, [c]);
-        }
-
-        const newStatuses: Status[] = newRows
-            .filter(s => s.user_id && !mutedUsers.includes(s.user_id))
-            .map(s => ({
-                id: s.id,
-                content: s.content,
-                date: s.date,
-                userId: s.user_id,
-                published: s.published ?? false,
-                createdAt: new Date(s.created_at).getTime(),
-                bundledDates: Array.isArray(s.bundled_dates) ? s.bundled_dates as string[] : undefined,
-                babyBirdUrl: s.baby_bird_url || undefined,
-                photoUrl: s.photo_url || undefined,
-                items: (itemsByStatus.get(s.id) || []).map(i => ({
-                    id: i.id as string,
-                    category: i.category as Category,
-                    title: i.title as string,
-                    subtitle: (i.subtitle as string | null) || undefined,
-                    rating: (i.rating as number | null) ?? undefined,
-                    notes: (i.notes as string | null) || undefined,
-                    image: (i.image as string | null) || undefined,
-                    createdAt: new Date(i.created_at as string).getTime(),
-                    consumedDates: Array.isArray(i.consumed_dates)
-                        ? (i.consumed_dates as string[]).map(d => new Date(d).getTime())
-                        : undefined,
-                })),
-                comments: (commentsByStatus.get(s.id) || [])
-                    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
-                    .map(c => ({
-                        id: c.id,
-                        statusId: c.status_id,
-                        userId: c.user_id,
-                        username: commentUsernames.get(c.user_id) || 'Unknown',
-                        content: c.content,
-                        createdAt: new Date(c.created_at).getTime(),
-                    })),
-            }));
-
-        const merged = [...this.state.allStatuses, ...newStatuses];
-        const newFeedHasMore = newRows.length >= FEED_FETCH_SIZE;
-        const newCursor = merged.length > 0
-            ? new Date(merged[merged.length - 1].createdAt).toISOString()
-            : feedCursor;
-
-        this.state = {
-            ...this.state,
-            allStatuses: merged,
-            feedHasMore: newFeedHasMore,
-            feedCursor: newCursor,
-        };
-        this.emit();
     }
 
     async ensureActiveStatus(): Promise<string> {
@@ -1470,30 +1114,7 @@ export function useUserProfile() {
             setIsAdmin(Boolean(me.isAdmin));
             setHasPublishedPost(Boolean(me.hasPublishedPost));
 
-            const fromMe = me.profile
-                ? {
-                    id: me.profile.id,
-                    username: me.profile.username,
-                    avatar_url: me.profile.avatar_url,
-                    categories: me.profile.categories || [],
-                    visibility: me.profile.visibility,
-                    is_private: me.profile.is_private,
-                    created_at: me.profile.created_at,
-                    muted_users: me.profile.muted_users || [],
-                    category_configs: me.profile.category_configs || {},
-                }
-                : null;
-
-            const { data, error } = fromMe
-                ? { data: fromMe, error: null }
-                : await supabase
-                    .from('user_profiles')
-                    .select('id,username,avatar_url,categories,visibility,is_private,created_at,muted_users,category_configs')
-                    .eq('id', linkedUserId)
-                    .single();
-
-            if (error && error.code !== 'PGRST116') throw error;
-
+            const data = me.profile;
             if (data) {
                 const visibility = normalizeProfileVisibility(data);
                 const mappedProfile = {
@@ -1666,46 +1287,30 @@ export function useUserProfile() {
     };
 }
 
+/** `userId`'s habits, or the signed-in user's own. */
 export function useHabits(userId?: string) {
+    const { user } = useAuth();
     const [habits, setHabits] = useState<Habit[]>([]);
     const [habitLogs, setHabitLogs] = useState<HabitLogRow[]>([]);
     const [loading, setLoading] = useState(true);
+    const latestFetchRef = useRef(0);
 
     const fetchHabits = useCallback(async () => {
-        // If userId provided, fetch for that user, otherwise current user
-        let targetId = userId;
-        if (!targetId) {
-            const me = await getLinkedMe();
-            if (!me.linkedUserId) {
-                setHabits([]);
-                setHabitLogs([]);
-                setLoading(false);
-                return;
-            }
-            targetId = me.linkedUserId;
+        const fetchNumber = ++latestFetchRef.current;
+        try {
+            const { habits: rows, logs } = await socialRead('habits', userId ? { user: userId } : {});
+            if (fetchNumber !== latestFetchRef.current) return; // a newer one is on its way
+            setHabits(rows.map((h) => ({
+                id: h.id,
+                userId: h.user_id,
+                name: h.name,
+                icon: h.icon,
+                sortOrder: h.sort_order
+            })));
+            setHabitLogs(logs);
+        } catch (error) {
+            console.error('Error fetching habits:', error);
         }
-
-        const { data } = await supabase
-            .from('user_habits')
-            .select('id,user_id,name,icon,sort_order')
-            .eq('user_id', targetId)
-            .order('sort_order');
-
-        setHabits((data || []).map((h: HabitRow) => ({
-            id: h.id,
-            userId: h.user_id,
-            name: h.name,
-            icon: h.icon,
-            sortOrder: h.sort_order
-        })));
-
-        const { data: logsData } = await supabase
-            .from('habit_logs')
-            .select('habit_id,date,completed,notes')
-            .eq('user_id', targetId);
-
-        setHabitLogs(logsData || []);
-
         setLoading(false);
     }, [userId]);
 
@@ -1754,7 +1359,7 @@ export function useHabits(userId?: string) {
             void fetchHabits();
         }, 0);
         return () => window.clearTimeout(timer);
-    }, [fetchHabits]);
+    }, [fetchHabits, user?.id]);
 
     return {
         habits,
@@ -1769,22 +1374,21 @@ export function useHabits(userId?: string) {
 }
 
 export function useFollows() {
+    const { user } = useAuth();
     const [following, setFollowing] = useState<string[]>([]);
 
+    const userId = user?.id;
     const fetchFollows = useCallback(async () => {
-        const me = await getLinkedMe();
-        if (!me.linkedUserId) {
+        if (!userId) {
             setFollowing([]);
             return;
         }
-
-        const { data } = await supabase
-            .from('follows')
-            .select('following_id')
-            .eq('follower_id', me.linkedUserId);
-
-        setFollowing((data || []).map((f: FollowRow) => f.following_id));
-    }, []);
+        try {
+            setFollowing((await socialRead('follows')).following);
+        } catch (error) {
+            console.error('Error fetching follows:', error);
+        }
+    }, [userId]);
 
     const toggleFollow = async (targetUserId: string) => {
         await socialWrite('social.follow.toggle', { targetUserId });
@@ -1808,88 +1412,45 @@ export function useFollows() {
     };
 }
 
-export function usePublicProfile(userId: string) {
-    const [profile, setProfile] = useState<UserProfile | null>(null);
-    const [loading, setLoading] = useState(true);
-
-    const fetch = useCallback(async () => {
-        if (!userId) {
-            setProfile(null);
-            setLoading(false);
-            return;
-        }
-        setLoading(true);
-        // Only select display-relevant columns; skip muted_users and
-        // category_configs to reduce egress on public profile views.
-        const { data } = await supabase
-            .from('user_profiles')
-            .select('id,username,avatar_url,categories,visibility,is_private,created_at,category_configs')
-            .eq('id', userId)
-            .single();
-
-        if (data) {
-            const visibility = normalizeProfileVisibility(data);
-            setProfile({
-                id: data.id,
-                username: data.username,
-                avatarUrl: data.avatar_url,
-                categories: data.categories || [],
-                visibility,
-                isPrivate: visibility === 'private',
-                createdAt: data.created_at,
-                categoryConfigs: data.category_configs || {},
-            });
-        }
-        setLoading(false);
-    }, [userId]);
+/**
+ * Reads something about one user, and again when the visitor signs in: they may be shown
+ * more then. `loading` only covers the first answer, so the second doesn't blank the page.
+ */
+function useReadAbout<T>(userId: string, read: (userId: string) => Promise<T>) {
+    const { user } = useAuth();
+    const [answer, setAnswer] = useState<{ userId: string; value?: T } | null>(null);
 
     useEffect(() => {
-        const timer = window.setTimeout(() => {
-            void fetch();
-        }, 0);
-        return () => window.clearTimeout(timer);
-    }, [fetch]);
-    return { profile, loading };
+        if (!userId) return;
+        let superseded = false;
+        read(userId)
+            .then((value) => {
+                if (!superseded) setAnswer({ userId, value });
+            })
+            .catch((error) => {
+                console.error('Error reading user data:', error);
+                if (!superseded) setAnswer((last) => (last?.userId === userId ? last : { userId }));
+            });
+        return () => {
+            superseded = true;
+        };
+    }, [userId, read, user?.id]);
+
+    const current = answer?.userId === userId ? answer : null;
+    return { value: current?.value, loading: Boolean(userId) && !current };
 }
 
+const readProfile = async (userId: string) => (await socialRead('profile', { user: userId })).profile;
+const readSavedItems = async (userId: string) => (await socialRead('saved', { user: userId })).savedItems;
+
+export function usePublicProfile(userId: string) {
+    const { value, loading } = useReadAbout(userId, readProfile);
+    return { profile: value ?? null, loading };
+}
+
+const NO_SAVED_ITEMS: SavedItem[] = [];
+
 export function useSavedItems(userId: string) {
-    const [savedItems, setSavedItems] = useState<SavedItem[]>([]);
-    const [loading, setLoading] = useState(true);
-
-    const fetchItems = useCallback(async () => {
-        if (!userId) {
-            setSavedItems([]);
-            setLoading(false);
-            return;
-        }
-        setLoading(true);
-        const { data } = await supabase
-            .from('saved_items')
-            .select('id,user_id,item_id,category,title,subtitle,image,notes,rating,source_user_id,created_at')
-            .eq('user_id', userId)
-            .order('created_at', { ascending: false });
-        setSavedItems((data || []).map((row: Record<string, unknown>) => ({
-            id: row.id as string,
-            userId: row.user_id as string,
-            itemId: row.item_id as string,
-            category: row.category as Category,
-            title: row.title as string,
-            subtitle: (row.subtitle as string | null) || undefined,
-            image: (row.image as string | null) || undefined,
-            notes: (row.notes as string | null) || undefined,
-            rating: (row.rating as number | null) ?? undefined,
-            sourceUserId: row.source_user_id as string,
-            createdAt: new Date(row.created_at as string).getTime(),
-        })));
-        setLoading(false);
-    }, [userId]);
-
-    useEffect(() => {
-        const timer = window.setTimeout(() => {
-            void fetchItems();
-        }, 0);
-        return () => window.clearTimeout(timer);
-    }, [fetchItems]);
-
-    return { savedItems, loading, refetch: fetchItems };
+    const { value, loading } = useReadAbout(userId, readSavedItems);
+    return { savedItems: value ?? NO_SAVED_ITEMS, loading };
 }
